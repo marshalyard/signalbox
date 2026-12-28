@@ -4,4 +4,55 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 
 You tell signalbox what should exist, and it keeps the components matching that. `yard` is its command.
 
-> **Status: being built.** The [design](https://marshalyard.github.io/docs/design/signalbox.html) covers the whole.
+> **Status: being built, and not usable yet.** It takes functions, stores them and tells whoever connects as
+> roundhouse, but roundhouse cannot connect yet. Pushing code, subscriptions, destinations, quotas and usage are
+> missing, and so is an image. The [design](https://marshalyard.github.io/docs/design/signalbox.html) covers the
+> whole.
+
+## Use it
+
+```sh
+signalbox run signalbox.example.yaml      # every setting is explained there
+export STATIONMASTER_ACCOUNT=stationmaster:shop:account/mira STATIONMASTER_KEY=mira.key
+yard apply -f shop.yaml                   # waits up to a minute, and fails if not all is live
+yard get function --tenant shop
+yard delete function/resize --tenant shop
+```
+
+```yaml
+kind: Function
+tenant: shop
+name: resize
+runtime: wasm
+code: resize@sha256:4b1d…                 # with all 64 digits; pushed to goodshed before
+timeout: 3s
+env: { API_KEY: "${API_KEY}" }
+```
+
+- **`${API_KEY}` stays a name.** roundhouse fills it in from its own environment, with the tenant in front: in tenant
+  `shop` it reads `TENANT_SHOP__API_KEY`, and in `my-shop` `TENANT_MY_SHOP__API_KEY`. So a tenant gets only what was
+  set for it. A name cannot hold `__` or start with `_`. Any other value is stored as it is and shown to whoever may
+  read the function, so do not write a secret here.
+- **After restoring a backup** run `signalbox restored <config.yaml>`. Components then change nothing until an operator
+  sends `POST /v1/component/roundhouse/accept`.
+
+## Limits for now
+
+Let only people whom you trust create functions:
+
+- **`allow_http` can name any address,** also one inside your own network.
+- **The functions of a deleted tenant stay.** A new tenant with the same name gets them.
+
+## API
+
+As the [conventions](https://marshalyard.github.io/docs/architecture/api.html) say: `function` in a tenant, `changes` of
+a tenant, and `component` for operators. `DELETE` answers `202`, and the function is `draining` until roundhouse has let
+go of it.
+
+| State | Meaning |
+|---|---|
+| `pending` | roundhouse has not taken it yet; `reason` says why |
+| `live` | roundhouse has it |
+| `refused` | roundhouse refused it, and goes on with what it had |
+| `draining` | deleted, and roundhouse has not let go of it yet |
+| `unknown` | roundhouse is not connected; `last` is what it was, `since` when that was first known |

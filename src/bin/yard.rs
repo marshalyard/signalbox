@@ -1,0 +1,76 @@
+//! yard: tells signalbox what should exist.
+
+use std::process::ExitCode;
+
+use serde_json::Value;
+use signalbox::client::{documents, Client, Document};
+use telegraph::tenant::DEFAULT;
+
+const FUNCTION: &str = "function/";
+const USAGE: &str = "usage:
+  yard apply -f <file.yaml>
+  yard get function [--tenant <tenant>]
+  yard get function/<name> [--tenant <tenant>]
+  yard delete function/<name> [--tenant <tenant>]
+  yard --version | --help
+
+SIGNALBOX_URL is where signalbox is, STATIONMASTER_ACCOUNT who you are, and STATIONMASTER_KEY the file with
+your key.";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (args, tenant) = match args[..] {
+        [ref rest @ .., "--tenant", tenant] => (rest, tenant),
+        ref all => (all, DEFAULT),
+    };
+    let one = |thing: &str| Document {
+        tenant: tenant.into(),
+        name: thing.strip_prefix(FUNCTION).unwrap_or_default().into(),
+        spec: Value::Null,
+    };
+    let result = match *args {
+        ["--version" | "-V"] => {
+            println!("yard {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        ["--help" | "-h"] => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        ["apply", "-f", path] => apply(path),
+        ["get", "function"] => ask(async |client| client.list(tenant).await.map(|()| true)),
+        ["get", thing] if thing.starts_with(FUNCTION) => {
+            ask(async |client| client.show(&one(thing)).await.map(|()| true))
+        }
+        ["delete", thing] if thing.starts_with(FUNCTION) => {
+            ask(async |client| client.delete(&one(thing)).await)
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        // It has said what is wrong.
+        Ok(false) => ExitCode::FAILURE,
+        Err(problem) => {
+            eprintln!("{problem}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn apply(path: &str) -> Result<bool, String> {
+    let text = std::fs::read_to_string(path).map_err(|problem| format!("{path}: {problem}"))?;
+    let documents = documents(&text).map_err(|problem| format!("{path}: {problem}"))?;
+    ask(async |client| client.apply(&documents).await)
+}
+
+/// Runs one command with a client.
+fn ask(command: impl AsyncFnOnce(&Client) -> Result<bool, String>) -> Result<bool, String> {
+    let client = Client::new(&|name| std::env::var(name).ok())?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|problem| problem.to_string())?;
+    runtime.block_on(command(&client))
+}

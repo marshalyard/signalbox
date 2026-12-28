@@ -1,0 +1,12 @@
+# Every setting. Only `stationmaster` is needed; the other values shown are the defaults, except where noted.
+# `${NAME}` is replaced by an environment variable and `${file:/path}` by a file's contents.
+server:
+  listen: 127.0.0.1:8050        # default 0.0.0.0:8050
+storage:
+  path: ./target/storage        # default /var/lib/signalbox; holds the database and the key
+# Where roundhouse finds code that is named without a registry, as in `resize@sha256:…`.
+registry: goodshed:8070
+stationmaster:
+  url: http://localhost:8060
+  public_key: "…"               # stationmaster writes it to its log when it starts
+  # max_age: 1h                 # refuse everyone when the permissions are older; default without limit

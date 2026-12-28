@@ -1,0 +1,168 @@
+//! What `yard` does: it asks a running signalbox.
+
+use std::time::{Duration, Instant};
+
+use http::{Method, StatusCode};
+use serde_json::{Map, Value};
+use telegraph::client::{account, Answer, Api};
+
+/// How long to wait until components have done what they are told.
+const PATIENCE: Duration = Duration::from_secs(60);
+const BETWEEN: Duration = Duration::from_millis(200);
+
+/// One function of a file, or of the command line.
+#[derive(Debug, PartialEq)]
+pub struct Document {
+    pub tenant: String,
+    pub name: String,
+    pub spec: Value,
+}
+
+/// Reads YAML documents.
+pub fn documents(text: &str) -> Result<Vec<Document>, String> {
+    let mut all = Vec::new();
+    for read in telegraph::config::documents(text)? {
+        let at = read.line;
+        all.push(document(read.fields).map_err(|p| format!("the document at line {at}: {p}"))?);
+    }
+    Ok(all)
+}
+
+fn document(mut fields: Map<String, Value>) -> Result<Document, String> {
+    let mut text = |field: &str| match fields.remove(field) {
+        None => Err(format!("it has no `{field}`")),
+        Some(Value::String(text)) => Ok(text),
+        Some(_) => Err(format!("`{field}` is not text")),
+    };
+    let kind = text("kind")?;
+    if kind != "Function" {
+        return Err(format!("there is no kind `{kind}`"));
+    }
+    Ok(Document {
+        tenant: text("tenant")?,
+        name: text("name")?,
+        spec: Value::Object(fields),
+    })
+}
+
+/// A signalbox, and who asks it.
+pub struct Client(Api);
+
+impl Client {
+    /// `env` looks up environment variables.
+    pub fn new(env: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let url = env("SIGNALBOX_URL").unwrap_or_else(|| "http://localhost:8050".into());
+        Ok(Self(Api::new(&url, "signalbox", account(env)?)?))
+    }
+
+    /// Asks about one function. Nothing if there is none.
+    async fn ask(&self, method: Method, one: &Document) -> Result<Option<Value>, String> {
+        let path = path(&one.tenant, &one.name);
+        let body = match method {
+            Method::PUT => one.spec.to_string(),
+            _ => String::new(),
+        };
+        let Answer { status, text, .. } = self.0.send(method, &path, &body).await?;
+        match status {
+            StatusCode::NOT_FOUND => Ok(None),
+            status if status.is_success() => read(&text).map(Some),
+            _ => Err(format!("{}: {text} ({})", shown(one), status.as_u16())),
+        }
+    }
+
+    /// Declares everything in `documents`, stopping at the first that signalbox refuses, and waits for
+    /// what becomes of it. Says whether all is live.
+    pub async fn apply(&self, documents: &[Document]) -> Result<bool, String> {
+        for one in documents {
+            self.ask(Method::PUT, one).await?;
+        }
+        let end = Instant::now() + PATIENCE;
+        let mut is_well = true;
+        for one in documents {
+            let (state, line) = loop {
+                let now = self.ask(Method::GET, one).await?;
+                let (state, line) = match &now {
+                    Some(now) => state(now),
+                    None => ("deleted", "deleted by someone else".into()),
+                };
+                if state != "pending" || Instant::now() > end {
+                    break (state.to_string(), line);
+                }
+                tokio::time::sleep(BETWEEN).await;
+            };
+            println!("{:<32}{line}", shown(one));
+            is_well &= state == "live";
+        }
+        Ok(is_well)
+    }
+
+    /// Deletes a function and waits until it is gone. Says whether it is.
+    pub async fn delete(&self, one: &Document) -> Result<bool, String> {
+        let mut now = self.ask(Method::DELETE, one).await?;
+        let end = Instant::now() + PATIENCE;
+        while let Some(there) = &now {
+            if Instant::now() > end {
+                println!("{:<32}{}", shown(one), state(there).1);
+                return Ok(false);
+            }
+            tokio::time::sleep(BETWEEN).await;
+            now = self.ask(Method::GET, one).await?;
+        }
+        println!("{:<32}deleted", shown(one));
+        Ok(true)
+    }
+
+    /// Prints one function in full.
+    pub async fn show(&self, one: &Document) -> Result<(), String> {
+        let now = self.ask(Method::GET, one).await?;
+        let now = now.ok_or_else(|| format!("{}: there is no such thing", shown(one)))?;
+        println!("{now:#}");
+        Ok(())
+    }
+
+    /// Prints a line for each function of a tenant.
+    pub async fn list(&self, tenant: &str) -> Result<(), String> {
+        let mut next = Some(format!("/v1/tenants/{tenant}/function"));
+        while let Some(path) = next {
+            let Answer {
+                status,
+                text,
+                next: more,
+            } = self.0.send(Method::GET, &path, "").await?;
+            if !status.is_success() {
+                return Err(format!("{text} ({})", status.as_u16()));
+            }
+            for one in read(&text)?.as_array().into_iter().flatten() {
+                let name = one["name"].as_str().unwrap_or_default();
+                let name = name.rsplit(':').next().unwrap_or_default();
+                println!("{name:<32}{}", state(one).1);
+            }
+            next = more;
+        }
+        Ok(())
+    }
+}
+
+fn path(tenant: &str, name: &str) -> String {
+    format!("/v1/tenants/{tenant}/function/{name}")
+}
+
+fn shown(one: &Document) -> String {
+    format!("function/{}", one.name)
+}
+
+fn read(text: &str) -> Result<Value, String> {
+    serde_json::from_str(text).map_err(|problem| format!("the answer is not JSON: {problem}"))
+}
+
+/// The state of a thing, and a line that says why.
+fn state(thing: &Value) -> (&str, String) {
+    let status = &thing["status"];
+    let state = status["state"].as_str().unwrap_or("unknown");
+    let line = match (status["reason"].as_str(), status["last"].as_str()) {
+        (Some(why), Some(last)) => format!("{state}: {why}; it was {last}"),
+        (Some(why), None) => format!("{state}: {why}"),
+        _ => state.into(),
+    };
+    (state, line)
+}

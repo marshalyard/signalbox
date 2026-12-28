@@ -1,0 +1,289 @@
+//! A running signalbox, with a stationmaster and a roundhouse that do what the test says.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::{HeaderMap, Method, Request};
+use http_body_util::{BodyExt, Full};
+use serde_json::{json, Value};
+use telegraph::client::http;
+use telegraph::connection::{Apply, Follower, Id, Item, Progress};
+use telegraph::guard::{component, Entry, Guard, Settings};
+use telegraph::identity::Identity;
+use telegraph::testing::{signs, Stationmaster, TIMES};
+use telegraph::trace::Tracer;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use signalbox::server::Server;
+use signalbox::state::{store, State};
+
+pub const DIGEST: &str = "sha256:4b1d0000000000000000000000000000000000000000000000000000000000aa";
+pub const DEV: &str = "stationmaster:shop:account/dev";
+pub const OPS: &str = "stationmaster::account/ops";
+pub const RESIZE: &str = "/v1/tenants/shop/function/resize";
+
+pub struct Yard {
+    pub folder: tempfile::TempDir,
+    pub station: Stationmaster,
+    pub address: String,
+    pub registry: String,
+    running: Option<Running>,
+}
+
+struct Running {
+    stop: oneshot::Sender<()>,
+    server: JoinHandle<()>,
+    follow: JoinHandle<()>,
+}
+
+pub struct Answer {
+    pub status: u16,
+    pub headers: HeaderMap,
+    pub text: String,
+}
+
+impl Answer {
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.text)
+            .unwrap_or_else(|_| panic!("{}: {}", self.status, self.text))
+    }
+}
+
+impl Yard {
+    /// With `dev`, who may do everything with functions in `shop`, and `ops`, an operator.
+    pub async fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let storage = folder.path().join("signalbox");
+        let station = Stationmaster::new("signalbox", &storage, folder.path(), TIMES).await;
+        let mut yard = Self {
+            folder,
+            station,
+            address: String::new(),
+            registry: "goodshed:8070".into(),
+            running: None,
+        };
+        yard.may(DEV, &["roundhouse:*", "signalbox:ReadChanges"], "*:shop:*");
+        yard.may(OPS, &["signalbox:*"], "*::*");
+        let roundhouse = yard.station.identity("stationmaster::component/roundhouse");
+        yard.station
+            .set(roundhouse.name.as_str(), &signs(&roundhouse, &[]));
+        yard.start().await;
+        yard.station.settled().await;
+        yard
+    }
+
+    /// Makes an account that may do this and nothing else.
+    pub fn may(&mut self, who: &str, actions: &[&str], resource: &str) {
+        let policy = who.replace("account/", "policy/");
+        let says = json!({"policy": {"applies_to": "holders", "statements": [
+            {"effect": "allow", "actions": actions, "resources": [resource]}]}});
+        self.station
+            .set(&policy, &serde_json::from_value(says).unwrap());
+        let account = self.station.identity(who);
+        let entry = Entry {
+            holds: vec![policy.parse().unwrap()],
+            ..signs(&account, &[])
+        };
+        self.station.set(who, &entry);
+    }
+
+    pub fn storage(&self) -> PathBuf {
+        self.folder.path().join("signalbox")
+    }
+
+    pub async fn start(&mut self) {
+        let settings = Settings {
+            url: format!("http://{}", self.station.address).parse().unwrap(),
+            public_key: self.station.identity.key.public().clone(),
+            name: None,
+            max_age: None,
+        };
+        let store = store(&self.storage()).unwrap();
+        let opened = Guard::open("signalbox", &settings, &self.storage(), TIMES).await;
+        let (guard, follow) = opened.unwrap();
+        let state = Arc::new(State::open(store, guard, &self.registry, TIMES).unwrap());
+        // The same address again, as components look for it there.
+        let listen = match self.address.as_str() {
+            "" => "127.0.0.1:0",
+            address => address,
+        };
+        let server = Server::bind(listen.parse().unwrap(), state, Tracer::off()).await;
+        let server = server.unwrap();
+        self.address = server.local_addr().unwrap().to_string();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let server = server.run_until(async {
+            let _ = stopped.await;
+        });
+        self.running = Some(Running {
+            stop,
+            server: tokio::spawn(server),
+            follow: tokio::spawn(follow),
+        });
+    }
+
+    pub async fn stop(&mut self) {
+        let running = self.running.take().unwrap();
+        running.stop.send(()).unwrap();
+        running.server.await.unwrap();
+        running.follow.abort();
+        // The last of what works in the background lets go of the database.
+        let start = Instant::now();
+        while let Err(problem) = store(&self.storage()) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{problem}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub async fn send(&self, who: &str, method: &str, path: &str, body: &str) -> Answer {
+        let audience = component("signalbox").unwrap();
+        let headers = self.station.identity(who).headers(&audience);
+        self.send_with(headers, method, path, body).await
+    }
+
+    pub async fn send_with(
+        &self,
+        headers: HeaderMap,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> Answer {
+        let mut request = Request::new(Full::new(Bytes::from(body.to_string())));
+        *request.method_mut() = method.parse::<Method>().unwrap();
+        *request.uri_mut() = format!("http://{}{path}", self.address).parse().unwrap();
+        *request.headers_mut() = headers;
+        let answer = http(false).unwrap().0.request(request).await.unwrap();
+        let (status, headers) = (answer.status().as_u16(), answer.headers().clone());
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        Answer {
+            status,
+            headers,
+            text,
+        }
+    }
+
+    /// Waits until a function has this status, and gives its reason.
+    pub async fn until(&self, path: &str, state: &str) -> String {
+        let start = Instant::now();
+        loop {
+            let now = self.send(DEV, "GET", path, "").await;
+            let status = match now.status {
+                404 => json!({"state": "gone"}),
+                _ => now.json()["status"].clone(),
+            };
+            if status["state"] == state {
+                return status["reason"].as_str().unwrap_or_default().into();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{status} is not {state}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    pub async fn roundhouse(&self) -> Roundhouse {
+        self.roundhouse_in("roundhouse").await
+    }
+
+    /// One that keeps its copy in this folder.
+    pub async fn roundhouse_in(&self, folder: &str) -> Roundhouse {
+        let identity = self.station.identity("stationmaster::component/roundhouse");
+        let signalbox = self.signalbox();
+        let server = telegraph::connection::Server {
+            url: format!("http://{}", self.address).parse().unwrap(),
+            client: http(false).unwrap().0,
+            identity,
+            name: signalbox.name,
+            key: signalbox.key.public().clone(),
+            times: TIMES,
+        };
+        let fake = Fake::default();
+        let path = self.folder.path().join(folder);
+        std::fs::create_dir_all(&path).unwrap();
+        let copy = path.join("signalbox.json");
+        let follower = Follower::open(server, copy, fake.clone()).await.unwrap();
+        Roundhouse {
+            fake,
+            run: tokio::spawn(follower.run()),
+        }
+    }
+
+    pub fn signalbox(&self) -> Identity {
+        let key = telegraph::identity::Key::open(&self.storage().join("identity.key"));
+        Identity {
+            name: component("signalbox").unwrap(),
+            key: Arc::new(key.unwrap()),
+        }
+    }
+}
+
+/// What roundhouse will do: it holds functions, and says what the test wants of some.
+#[derive(Clone, Default)]
+pub struct Fake(Arc<Mutex<Held>>);
+
+#[derive(Default)]
+struct Held {
+    functions: BTreeMap<String, Value>,
+    says: BTreeMap<String, Result<Progress, String>>,
+}
+
+pub struct Roundhouse {
+    fake: Fake,
+    run: JoinHandle<()>,
+}
+
+impl Roundhouse {
+    /// What it holds, by whole name.
+    pub fn functions(&self) -> BTreeMap<String, Value> {
+        self.fake.0.lock().unwrap().functions.clone()
+    }
+
+    /// What it says from now on of any change of this one. `Done` is what it says by itself.
+    pub fn says(&self, name: &str, what: Result<Progress, String>) {
+        let mut held = self.fake.0.lock().unwrap();
+        held.says.insert(name.into(), what);
+    }
+}
+
+impl Drop for Roundhouse {
+    fn drop(&mut self) {
+        self.run.abort();
+    }
+}
+
+impl Fake {
+    fn change(&self, name: &str, spec: Option<Value>) -> Result<Progress, String> {
+        let mut held = self.0.lock().unwrap();
+        let says = held.says.get(name).cloned().unwrap_or(Ok(Progress::Done));
+        if says == Ok(Progress::Done) {
+            match spec {
+                Some(spec) => held.functions.insert(name.into(), spec),
+                None => held.functions.remove(name),
+            };
+        }
+        says
+    }
+}
+
+impl Apply for Fake {
+    async fn set(&mut self, item: &Item) -> Result<Progress, String> {
+        assert_eq!(item.id.kind, "function");
+        self.change(&item.id.name, Some(item.spec.clone()))
+    }
+
+    async fn remove(&mut self, id: &Id) -> Result<Progress, String> {
+        self.change(&id.name, None)
+    }
+}
+
+/// The fields of a function with this timeout.
+pub fn fields(timeout: &str) -> String {
+    json!({"runtime": "wasm", "code": format!("resize@{DIGEST}"), "timeout": timeout}).to_string()
+}
