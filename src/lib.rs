@@ -5,6 +5,7 @@ pub mod client;
 pub mod config;
 pub mod function;
 pub mod metrics;
+mod push;
 pub mod server;
 pub mod state;
 pub mod store;

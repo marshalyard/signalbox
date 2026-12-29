@@ -1608,6 +1608,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

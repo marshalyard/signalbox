@@ -1,10 +1,14 @@
 //! What `yard` does: it asks a running signalbox.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use http::{Method, StatusCode};
 use serde_json::{Map, Value};
 use telegraph::client::{account, Answer, Api};
+use telegraph::tenant::check_name;
+
+use crate::push::Goodshed;
 
 /// How long to wait until components have done what they are told.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -45,14 +49,22 @@ fn document(mut fields: Map<String, Value>) -> Result<Document, String> {
     })
 }
 
-/// A signalbox, and who asks it.
-pub struct Client(Api);
+/// A signalbox and a goodshed, and who asks them.
+pub struct Client {
+    signalbox: Api,
+    goodshed: Goodshed,
+}
 
 impl Client {
     /// `env` looks up environment variables.
     pub fn new(env: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
         let url = env("SIGNALBOX_URL").unwrap_or_else(|| "http://localhost:8050".into());
-        Ok(Self(Api::new(&url, "signalbox", account(env)?)?))
+        let goodshed = env("GOODSHED_URL").unwrap_or_else(|| "http://localhost:8070".into());
+        let caller = account(env)?;
+        Ok(Self {
+            goodshed: Goodshed::new(&goodshed, caller.clone())?,
+            signalbox: Api::new(&url, "signalbox", caller)?,
+        })
     }
 
     /// Asks about one function. Nothing if there is none.
@@ -62,7 +74,7 @@ impl Client {
             Method::PUT => one.spec.to_string(),
             _ => String::new(),
         };
-        let Answer { status, text, .. } = self.0.send(method, &path, &body).await?;
+        let Answer { status, text, .. } = self.signalbox.send(method, &path, &body).await?;
         match status {
             StatusCode::NOT_FOUND => Ok(None),
             status if status.is_success() => read(&text).map(Some),
@@ -71,8 +83,14 @@ impl Client {
     }
 
     /// Declares everything in `documents`, stopping at the first that signalbox refuses, and waits for
-    /// what becomes of it. Says whether all is live.
-    pub async fn apply(&self, documents: &[Document]) -> Result<bool, String> {
+    /// what becomes of it. Says whether all is live. Code that is a file or a tag goes to goodshed or is
+    /// looked up there first, so that nothing is declared if that fails. A file is found from `folder`.
+    pub async fn apply(&self, mut documents: Vec<Document>, folder: &Path) -> Result<bool, String> {
+        for one in &mut documents {
+            let known = self.code(one, folder).await;
+            known.map_err(|problem| format!("{}: {problem}", shown(one)))?;
+        }
+        let documents = &documents;
         for one in documents {
             self.ask(Method::PUT, one).await?;
         }
@@ -94,6 +112,46 @@ impl Client {
             is_well &= state == "live";
         }
         Ok(is_well)
+    }
+
+    /// Makes `code` a digest, as signalbox wants it.
+    async fn code(&self, one: &mut Document, folder: &Path) -> Result<(), String> {
+        let Some(code) = one.spec["code"].as_str() else {
+            return Ok(());
+        };
+        let code = code.to_string();
+        if code.contains('@') {
+            return Ok(());
+        }
+        // Both go into a path at goodshed.
+        let repository = |name: &str| -> Result<String, String> {
+            check_name(&one.tenant)?;
+            check_name(name)?;
+            Ok(format!("{}/{name}", one.tenant))
+        };
+        let is_file = code.starts_with(['.', '/']) || code.ends_with(".wasm");
+        let known = if is_file {
+            let path = folder.join(&code);
+            let bytes =
+                std::fs::read(&path).map_err(|problem| format!("{}: {problem}", path.display()))?;
+            let digest = self.goodshed.push(&repository(&one.name)?, bytes).await?;
+            format!("{}@{digest}", one.name)
+        } else {
+            let is_tag = |tag: &str| {
+                let allowed = |b: u8| b.is_ascii_alphanumeric() || b"_.-".contains(&b);
+                !tag.is_empty() && !tag.starts_with(['.', '-']) && tag.bytes().all(allowed)
+            };
+            match code.split_once(':') {
+                Some((name, tag)) if !name.contains('/') && is_tag(tag) => {
+                    let digest = self.goodshed.resolve(&repository(name)?, tag).await?;
+                    format!("{name}@{digest}")
+                }
+                // signalbox says what is wrong with it.
+                _ => return Ok(()),
+            }
+        };
+        one.spec["code"] = known.into();
+        Ok(())
     }
 
     /// Deletes a function and waits until it is gone. Says whether it is.
@@ -128,7 +186,7 @@ impl Client {
                 status,
                 text,
                 next: more,
-            } = self.0.send(Method::GET, &path, "").await?;
+            } = self.signalbox.send(Method::GET, &path, "").await?;
             if !status.is_success() {
                 return Err(format!("{text} ({})", status.as_u16()));
             }

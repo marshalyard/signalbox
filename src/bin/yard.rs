@@ -1,5 +1,6 @@
 //! yard: tells signalbox what should exist.
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::Value;
@@ -14,8 +15,11 @@ const USAGE: &str = "usage:
   yard delete function/<name> [--tenant <tenant>]
   yard --version | --help
 
-SIGNALBOX_URL is where signalbox is, STATIONMASTER_ACCOUNT who you are, and STATIONMASTER_KEY the file with
-your key.";
+`code` in a file can name a file, as ./resize.wasm, or a tag, as resize:v1. It is pushed to goodshed, or
+looked up there, before the function is declared.
+
+SIGNALBOX_URL is where signalbox is, GOODSHED_URL where goodshed is, STATIONMASTER_ACCOUNT who you are, and
+STATIONMASTER_KEY the file with your key.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -65,7 +69,9 @@ fn main() -> ExitCode {
 fn apply(path: &str) -> Result<bool, String> {
     let text = std::fs::read_to_string(path).map_err(|problem| format!("{path}: {problem}"))?;
     let documents = documents(&text).map_err(|problem| format!("{path}: {problem}"))?;
-    ask(async |client| client.apply(&documents).await)
+    // A file that is named in it is next to it.
+    let folder = Path::new(path).parent().unwrap_or(Path::new("."));
+    ask(async |client| client.apply(documents, folder).await)
 }
 
 /// Runs one command with a client.

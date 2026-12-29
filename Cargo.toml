@@ -17,6 +17,8 @@ bytes = "1"
 http = "1"
 http-body-util = "0.1"
 hyper = "1"
+# For the digests of code that `yard` pushes.
+ring = "0.17"
 # SQLite is compiled in, so that there is nothing to install.
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint", "serde_json"] }
 serde = { version = "1", features = ["derive"] }

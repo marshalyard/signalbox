@@ -4,8 +4,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 
 You tell signalbox what should exist, and it keeps the components matching that. `yard` is its command.
 
-> **Status: being built.** Functions work: what you declare here runs on roundhouse. Pushing code, subscriptions,
-> destinations, quotas and usage are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
+> **Status: being built.** Functions work: `yard` pushes their code, and what you declare here runs on roundhouse.
+> Subscriptions, destinations, quotas and usage are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
 > covers the whole.
 
 ## Set it up
@@ -24,7 +24,7 @@ The image is `ghcr.io/marshalyard/signalbox`, with `yard` in it as well.
 ```sh
 signalbox run signalbox.example.yaml      # every setting is explained there
 export STATIONMASTER_ACCOUNT=stationmaster:shop:account/mira STATIONMASTER_KEY=mira.key
-yard apply -f shop.yaml                   # waits up to a minute, and fails if not all is live
+yard apply -f shop.yaml                   # pushes the code, then waits up to a minute, and fails if not all is live
 yard get function --tenant shop
 yard delete function/resize --tenant shop
 ```
@@ -34,11 +34,15 @@ kind: Function
 tenant: shop
 name: resize
 runtime: wasm
-code: resize@sha256:4b1d…                 # with all 64 digits; pushed to goodshed before
+code: ./resize.wasm                       # or resize:v1, or resize@sha256:4b1d… with all 64 digits
 timeout: 3s
 env: { API_KEY: "${API_KEY}" }
 ```
 
+- **`code` can be a file,** found next to the YAML file. `yard` pushes it to the repository `<tenant>/<name>` of
+  [goodshed](https://github.com/marshalyard/goodshed), and only what is not there yet. A tag is looked up there, so
+  that the function keeps running the same code when the tag moves. Both take `goodshed:PullImage`, and a push also
+  `goodshed:PushImage`, on the repository. goodshed is at `GOODSHED_URL`, by default `http://localhost:8070`.
 - **`${API_KEY}` stays a name.** roundhouse fills it in from its own environment, with the tenant in front: in tenant
   `shop` it reads `TENANT_SHOP__API_KEY`, and in `my-shop` `TENANT_MY_SHOP__API_KEY`. So a tenant gets only what was
   set for it. A name cannot hold `__` or start with `_`. Any other value is stored as it is and shown to whoever may

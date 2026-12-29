@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod registry;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -42,6 +44,20 @@ struct Running {
     follow: JoinHandle<()>,
 }
 
+/// Tells a stationmaster of an account that may do this and nothing else.
+pub fn may(station: &mut Stationmaster, who: &str, actions: &[&str], resource: &str) {
+    let policy = who.replace("account/", "policy/");
+    let says = json!({"policy": {"applies_to": "holders", "statements": [
+        {"effect": "allow", "actions": actions, "resources": [resource]}]}});
+    station.set(&policy, &serde_json::from_value(says).unwrap());
+    let account = station.identity(who);
+    let entry = Entry {
+        holds: vec![policy.parse().unwrap()],
+        ..signs(&account, &[])
+    };
+    station.set(who, &entry);
+}
+
 pub struct Answer {
     pub status: u16,
     pub headers: HeaderMap,
@@ -80,17 +96,7 @@ impl Yard {
 
     /// Makes an account that may do this and nothing else.
     pub fn may(&mut self, who: &str, actions: &[&str], resource: &str) {
-        let policy = who.replace("account/", "policy/");
-        let says = json!({"policy": {"applies_to": "holders", "statements": [
-            {"effect": "allow", "actions": actions, "resources": [resource]}]}});
-        self.station
-            .set(&policy, &serde_json::from_value(says).unwrap());
-        let account = self.station.identity(who);
-        let entry = Entry {
-            holds: vec![policy.parse().unwrap()],
-            ..signs(&account, &[])
-        };
-        self.station.set(who, &entry);
+        may(&mut self.station, who, actions, resource);
     }
 
     pub fn storage(&self) -> PathBuf {

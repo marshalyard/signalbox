@@ -5,7 +5,9 @@ mod common;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{Yard, DEV, DIGEST};
+use common::registry::{digest, Registry};
+use common::{may, Yard, DEV, DIGEST, RESIZE};
+use telegraph::testing::{Stationmaster, TIMES};
 
 /// Another signalbox as a program, which knows the same people.
 struct Program {
@@ -60,11 +62,17 @@ fn run(yard: &Yard) -> Program {
 }
 
 async fn ask(yard: &Yard, address: &str, args: &[&str]) -> Output {
+    ask_with(yard, address, "http://127.0.0.1:1", args).await
+}
+
+/// With a goodshed to push to.
+async fn ask_with(yard: &Yard, address: &str, goodshed: &str, args: &[&str]) -> Output {
     let key = yard.folder.path().join(DEV.replace([':', '/'], "-"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_yard"));
     command
         .args(args)
         .env("SIGNALBOX_URL", format!("http://{address}"))
+        .env("GOODSHED_URL", goodshed)
         .env("STATIONMASTER_ACCOUNT", DEV)
         .env("STATIONMASTER_KEY", key)
         .stdin(Stdio::null());
@@ -173,4 +181,187 @@ async fn the_program_runs_alone_and_stops_when_asked() {
     std::fs::write(&path, "server: {}\n").unwrap();
     let without = said(&signalbox(&["check", &path]).output().unwrap(), 1);
     assert!(without.contains("stationmaster: is needed"), "{without}");
+}
+
+const WASM: &[u8] = b"\0asm\x0d\0\x01\0 a function";
+
+/// Writes a function with this `code` next to a folder with its file.
+fn declare(yard: &Yard, code: &str) -> String {
+    let folder = yard.folder.path().join("build");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("resize.wasm"), WASM).unwrap();
+    let file = yard.folder.path().join("resize.yaml");
+    let text = format!("kind: Function\ntenant: shop\nname: resize\nruntime: wasm\ncode: {code}\n");
+    std::fs::write(&file, text).unwrap();
+    file.to_str().unwrap().into()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn yard_pushes_the_file_that_code_names_once() {
+    let yard = Yard::new().await;
+    let roundhouse = yard.roundhouse().await;
+    let registry = Registry::default();
+    let goodshed = registry.start().await;
+    // The path is from the folder of the YAML file, not from where `yard` runs.
+    let file = declare(&yard, "build/resize.wasm");
+    let apply = ["apply", "-f", &file];
+    let applied = said(&ask_with(&yard, &yard.address, &goodshed, &apply).await, 0);
+    assert!(applied.ends_with("live\n"), "{applied}");
+
+    let component = &roundhouse.functions()["roundhouse:shop:function/resize"]["component"];
+    let (at, image) = component.as_str().unwrap().split_once('@').unwrap();
+    assert_eq!(at, "goodshed:8070/shop/resize");
+    let stored = registry.stored().images[&format!("shop/resize/{image}")].clone();
+    assert_eq!(digest(&stored), image);
+    let stored: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored["layers"][0]["mediaType"], "application/wasm");
+    assert_eq!(stored["layers"][0]["digest"], digest(WASM));
+    assert_eq!(
+        registry.stored().files[&format!("shop/resize/{}", digest(WASM))],
+        WASM
+    );
+
+    // The function and the empty config. Nothing is sent again.
+    assert_eq!(registry.stored().uploads, 2);
+    said(&ask_with(&yard, &yard.address, &goodshed, &apply).await, 0);
+    assert_eq!(registry.stored().uploads, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn yard_turns_a_tag_into_a_digest() {
+    let yard = Yard::new().await;
+    let roundhouse = yard.roundhouse().await;
+    let registry = Registry::default();
+    let goodshed = registry.start().await;
+    let image = b"an image".to_vec();
+    registry
+        .stored()
+        .images
+        .insert("shop/resize/v1".into(), image.clone());
+    let file = declare(&yard, "resize:v1");
+    said(
+        &ask_with(&yard, &yard.address, &goodshed, &["apply", "-f", &file]).await,
+        0,
+    );
+    let component = &roundhouse.functions()["roundhouse:shop:function/resize"]["component"];
+    let expected = format!("goodshed:8070/shop/resize@{}", digest(&image));
+    assert_eq!(component.as_str(), Some(expected.as_str()));
+
+    let file = declare(&yard, "resize:v2");
+    let output = ask_with(&yard, &yard.address, &goodshed, &["apply", "-f", &file]).await;
+    let wrong = said(&output, 1);
+    assert!(wrong.contains("there is no `resize:v2`"), "{wrong}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_declared_if_its_code_cannot_be_pushed() {
+    let yard = Yard::new().await;
+    let registry = Registry::default();
+    let goodshed = registry.start().await;
+
+    let file = declare(&yard, "./missing.wasm");
+    let output = ask_with(&yard, &yard.address, &goodshed, &["apply", "-f", &file]).await;
+    let wrong = said(&output, 1);
+    assert!(wrong.contains("missing.wasm"), "{wrong}");
+
+    registry.stored().refuses = true;
+    let file = declare(&yard, "build/resize.wasm");
+    let output = ask_with(&yard, &yard.address, &goodshed, &["apply", "-f", &file]).await;
+    let wrong = said(&output, 1);
+    assert!(wrong.contains("you may not push here (403)"), "{wrong}");
+    assert_eq!(yard.send(DEV, "GET", RESIZE, "").await.status, 404);
+}
+
+/// Run with `SIGNALBOX_TEST_GOODSHED=<path of goodshed> cargo test -- --ignored`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a goodshed program"]
+async fn yard_pushes_to_a_real_goodshed() {
+    let program = std::env::var("SIGNALBOX_TEST_GOODSHED").expect("SIGNALBOX_TEST_GOODSHED");
+    let yard = {
+        let mut yard = Yard::new().await;
+        yard.may(DEV, &["roundhouse:*"], "*:shop:*");
+        yard
+    };
+    let _roundhouse = yard.roundhouse().await;
+    // goodshed has a stationmaster of its own here, as this one serves one component. The accounts are
+    // the same.
+    let storage = yard.folder.path().join("goodshed");
+    let folder = yard.folder.path();
+    let mut station = Stationmaster::new("goodshed", &storage, folder, TIMES).await;
+    let actions = ["goodshed:PullImage", "goodshed:PushImage"];
+    may(&mut station, DEV, &actions, "*:shop:*");
+
+    let config = yard.folder.path().join("goodshed.yaml");
+    let text = format!(
+        "server: {{ listen: '127.0.0.1:0' }}\nstorage: {{ path: '{}' }}\nlimits: {{ keep_free: 1MiB }}\nstationmaster: {{ url: 'http://{}', public_key: '{}' }}\n",
+        storage.display(), station.address, station.identity.key.public()
+    );
+    std::fs::write(&config, text).unwrap();
+    let log = yard.folder.path().join("goodshed.log");
+    let child = Command::new(program)
+        .args(["run", config.to_str().unwrap()])
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut goodshed = Program {
+        child,
+        address: String::new(),
+    };
+    let start = Instant::now();
+    while goodshed.address.is_empty() {
+        let text = std::fs::read_to_string(&log).unwrap();
+        let listens = text
+            .split_inclusive('\n')
+            .find_map(|line| line.strip_prefix("listening on ")?.strip_suffix('\n'));
+        goodshed.address = listens.unwrap_or_default().into();
+        assert!(goodshed.child.try_wait().unwrap().is_none(), "{text}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let url = format!("http://{}", goodshed.address);
+
+    let file = declare(&yard, "build/resize.wasm");
+    let apply = ["apply", "-f", &file];
+    // goodshed needs a moment until it has the permissions.
+    let start = Instant::now();
+    loop {
+        let output = ask_with(&yard, &yard.address, &url, &apply).await;
+        if !String::from_utf8_lossy(&output.stderr).contains("(503)") {
+            said(&output, 0);
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+    }
+    // Again, with what is there already.
+    said(&ask_with(&yard, &yard.address, &url, &apply).await, 0);
+
+    let file = declare(&yard, "resize:v1");
+    let output = ask_with(&yard, &yard.address, &url, &["apply", "-f", &file]).await;
+    let wrong = said(&output, 1);
+    assert!(wrong.contains("there is no `resize:v1`"), "{wrong}");
+
+    // Without the permission, in goodshed's words.
+    may(&mut station, DEV, &["goodshed:PullImage"], "*:shop:*");
+    station.settled().await;
+    let file = declare(&yard, "build/resize.wasm");
+    std::fs::write(yard.folder.path().join("build/resize.wasm"), b"other code").unwrap();
+    let start = Instant::now();
+    loop {
+        let output = ask_with(&yard, &yard.address, &url, &["apply", "-f", &file]).await;
+        if output.status.code() == Some(1) {
+            let wrong = said(&output, 1);
+            assert!(
+                wrong.contains("goodshed: ") && wrong.contains("(403)"),
+                "{wrong}"
+            );
+            assert!(!wrong.contains("goodshed:  "), "{wrong}");
+            println!("{wrong}");
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "it still may");
+    }
 }
