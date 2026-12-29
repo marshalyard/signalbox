@@ -120,6 +120,34 @@ async fn yard_applies_shows_and_deletes() {
         "{refused}"
     );
 
+    // The subscription first, although it needs the function.
+    let _pointsman = yard.pointsman().await;
+    let orders =
+        "kind: Subscription\ntenant: shop\nname: orders\nmatch: { type: 'order.*' }\nto: later\n";
+    std::fs::write(file, format!("{orders}---\n{}", one("later"))).unwrap();
+    let applied = said(&ask(&yard, &yard.address, &["apply", "-f", file]).await, 0);
+    let lines: Vec<Vec<&str>> = applied
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        lines,
+        [["subscription/orders", "live"], ["function/later", "live"]]
+    );
+    let tenant = ["--tenant", "shop"];
+    let list = ["get", "subscription", tenant[0], tenant[1]];
+    let listed = said(&ask(&yard, &yard.address, &list).await, 0);
+    assert!(listed.starts_with("subscription/orders "), "{listed}");
+    let show = ["get", "subscription/orders", tenant[0], tenant[1]];
+    let shown = said(&ask(&yard, &yard.address, &show).await, 0);
+    assert!(shown.contains("\"to\": \"later\""), "{shown}");
+    let delete = ["delete", "subscription/orders", tenant[0], tenant[1]];
+    let gone = said(&ask(&yard, &yard.address, &delete).await, 0);
+    assert!(
+        gone.contains("subscription/orders") && gone.ends_with("deleted\n"),
+        "{gone}"
+    );
+
     std::fs::write(file, one("crop") + "---\nkind: Funktion\n").unwrap();
     let wrong = said(&ask(&yard, &yard.address, &["apply", "-f", file]).await, 1);
     assert!(
@@ -136,7 +164,7 @@ async fn yard_applies_shows_and_deletes() {
         said(&ask(&yard, &yard.address, &list).await, 0)
             .lines()
             .count(),
-        2
+        3
     );
     let delete = ["delete", "function/resize", shop[0], shop[1]];
     let deleted = said(&ask(&yard, &yard.address, &delete).await, 0);

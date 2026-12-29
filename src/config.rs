@@ -17,6 +17,8 @@ pub struct Config {
     pub storage: PathBuf,
     /// Where roundhouse finds code that is named without a registry.
     pub registry: String,
+    /// Where pointsman reaches roundhouse.
+    pub roundhouse: String,
     pub stationmaster: Settings,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
@@ -32,6 +34,7 @@ struct File {
     #[serde(default)]
     storage: StorageFile,
     registry: Option<String>,
+    roundhouse: Option<String>,
     stationmaster: Option<StationmasterFile>,
     #[serde(default)]
     tracing: TracingFile,
@@ -64,6 +67,9 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         let problem = "is not a host such as goodshed.example or localhost:8070";
         is_host(text).then(|| text.into()).ok_or(problem.into())
     });
+    let roundhouse = file.roundhouse;
+    let roundhouse = roundhouse.unwrap_or_else(|| "http://roundhouse:8090".into());
+    let roundhouse = check.url("roundhouse", &roundhouse);
     let is_there = file.stationmaster.is_some();
     let stationmaster = check.stationmaster(file.stationmaster);
     let tracing = check.tracing(file.tracing);
@@ -76,10 +82,14 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         // What is wrong with it was noted already.
         return check.finish(()).and(Err(Errors(Vec::new())));
     };
+    let Some(roundhouse) = roundhouse else {
+        return check.finish(()).and(Err(Errors(Vec::new())));
+    };
     check.finish(Config {
         listen,
         storage,
         registry,
+        roundhouse: roundhouse.to_string(),
         stationmaster,
         tracing,
     })

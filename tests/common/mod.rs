@@ -84,11 +84,15 @@ impl Yard {
             registry: "goodshed:8070".into(),
             running: None,
         };
-        yard.may(DEV, &["roundhouse:*", "signalbox:ReadChanges"], "*:shop:*");
+        let actions = ["roundhouse:*", "pointsman:*", "signalbox:ReadChanges"];
+        yard.may(DEV, &actions, "*:shop:*");
         yard.may(OPS, &["signalbox:*"], "*::*");
         let roundhouse = yard.station.identity("stationmaster::component/roundhouse");
         yard.station
             .set(roundhouse.name.as_str(), &signs(&roundhouse, &[]));
+        let pointsman = yard.station.identity("stationmaster::component/pointsman");
+        yard.station
+            .set(pointsman.name.as_str(), &signs(&pointsman, &[]));
         yard.start().await;
         yard.station.settled().await;
         yard
@@ -113,7 +117,16 @@ impl Yard {
         let store = store(&self.storage()).unwrap();
         let opened = Guard::open("signalbox", &settings, &self.storage(), TIMES).await;
         let (guard, follow) = opened.unwrap();
-        let state = Arc::new(State::open(store, guard, &self.registry, TIMES).unwrap());
+        let state = Arc::new(
+            State::open(
+                store,
+                guard,
+                &self.registry,
+                "http://roundhouse:8090",
+                TIMES,
+            )
+            .unwrap(),
+        );
         // The same address again, as components look for it there.
         let listen = match self.address.as_str() {
             "" => "127.0.0.1:0",
@@ -200,7 +213,18 @@ impl Yard {
 
     /// One that keeps its copy in this folder.
     pub async fn roundhouse_in(&self, folder: &str) -> Roundhouse {
-        let identity = self.station.identity("stationmaster::component/roundhouse");
+        self.component("roundhouse", "function", folder).await
+    }
+
+    /// Stands for pointsman, which holds subscriptions.
+    pub async fn pointsman(&self) -> Roundhouse {
+        self.component("pointsman", "subscription", "pointsman")
+            .await
+    }
+
+    async fn component(&self, own: &str, kind: &'static str, folder: &str) -> Roundhouse {
+        let identity = format!("stationmaster::component/{own}");
+        let identity = self.station.identity(&identity);
         let signalbox = self.signalbox();
         let server = telegraph::connection::Server {
             url: format!("http://{}", self.address).parse().unwrap(),
@@ -210,7 +234,10 @@ impl Yard {
             key: signalbox.key.public().clone(),
             times: TIMES,
         };
-        let fake = Fake::default();
+        let fake = Fake {
+            kind,
+            ..Fake::default()
+        };
         let path = self.folder.path().join(folder);
         std::fs::create_dir_all(&path).unwrap();
         let copy = path.join("signalbox.json");
@@ -230,9 +257,12 @@ impl Yard {
     }
 }
 
-/// What roundhouse will do: it holds functions, and says what the test wants of some.
+/// What a component does: it holds items of one kind, and says what the test wants of some.
 #[derive(Clone, Default)]
-pub struct Fake(Arc<Mutex<Held>>);
+pub struct Fake {
+    kind: &'static str,
+    held: Arc<Mutex<Held>>,
+}
 
 #[derive(Default)]
 struct Held {
@@ -248,12 +278,12 @@ pub struct Roundhouse {
 impl Roundhouse {
     /// What it holds, by whole name.
     pub fn functions(&self) -> BTreeMap<String, Value> {
-        self.fake.0.lock().unwrap().functions.clone()
+        self.fake.held.lock().unwrap().functions.clone()
     }
 
     /// What it says from now on of any change of this one. `Done` is what it says by itself.
     pub fn says(&self, name: &str, what: Result<Progress, String>) {
-        let mut held = self.fake.0.lock().unwrap();
+        let mut held = self.fake.held.lock().unwrap();
         held.says.insert(name.into(), what);
     }
 }
@@ -266,7 +296,7 @@ impl Drop for Roundhouse {
 
 impl Fake {
     fn change(&self, name: &str, spec: Option<Value>) -> Result<Progress, String> {
-        let mut held = self.0.lock().unwrap();
+        let mut held = self.held.lock().unwrap();
         let says = held.says.get(name).cloned().unwrap_or(Ok(Progress::Done));
         if says == Ok(Progress::Done) {
             match spec {
@@ -280,7 +310,7 @@ impl Fake {
 
 impl Apply for Fake {
     async fn set(&mut self, item: &Item) -> Result<Progress, String> {
-        assert_eq!(item.id.kind, "function");
+        assert_eq!(item.id.kind, self.kind);
         self.change(&item.id.name, Some(item.spec.clone()))
     }
 

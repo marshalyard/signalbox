@@ -13,6 +13,7 @@ pub struct Metrics(Mutex<BTreeMap<u16, u64>>);
 /// What there is at the moment.
 pub struct Counts {
     pub functions: usize,
+    pub subscriptions: usize,
     pub revision: u64,
     /// Each component, and whether it is connected.
     pub components: Vec<(&'static str, bool)>,
@@ -35,6 +36,7 @@ impl Metrics {
         let name = "signalbox_things";
         text.head(name, "gauge", "What is declared, by kind.");
         text.sample(name, "kind=\"function\"", now.functions);
+        text.sample(name, "kind=\"subscription\"", now.subscriptions);
         let name = "signalbox_revision";
         text.head(name, "gauge", "The number of the last change.");
         text.sample(name, "", now.revision);

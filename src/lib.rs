@@ -9,3 +9,4 @@ mod push;
 pub mod server;
 pub mod state;
 pub mod store;
+pub mod subscription;

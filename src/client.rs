@@ -14,9 +14,11 @@ use crate::push::Goodshed;
 const PATIENCE: Duration = Duration::from_secs(60);
 const BETWEEN: Duration = Duration::from_millis(200);
 
-/// One function of a file, or of the command line.
+/// One thing of a file, or of the command line.
 #[derive(Debug, PartialEq)]
 pub struct Document {
+    /// `function` or `subscription`, as in paths and names.
+    pub kind: &'static str,
     pub tenant: String,
     pub name: String,
     pub spec: Value,
@@ -38,11 +40,13 @@ fn document(mut fields: Map<String, Value>) -> Result<Document, String> {
         Some(Value::String(text)) => Ok(text),
         Some(_) => Err(format!("`{field}` is not text")),
     };
-    let kind = text("kind")?;
-    if kind != "Function" {
-        return Err(format!("there is no kind `{kind}`"));
-    }
+    let kind = match text("kind")?.as_str() {
+        "Function" => "function",
+        "Subscription" => "subscription",
+        other => return Err(format!("there is no kind `{other}`")),
+    };
     Ok(Document {
+        kind,
         tenant: text("tenant")?,
         name: text("name")?,
         spec: Value::Object(fields),
@@ -67,9 +71,9 @@ impl Client {
         })
     }
 
-    /// Asks about one function. Nothing if there is none.
+    /// Asks about one thing. Nothing if there is none.
     async fn ask(&self, method: Method, one: &Document) -> Result<Option<Value>, String> {
-        let path = path(&one.tenant, &one.name);
+        let path = path(one.kind, &one.tenant, &one.name);
         let body = match method {
             Method::PUT => one.spec.to_string(),
             _ => String::new(),
@@ -91,8 +95,11 @@ impl Client {
             known.map_err(|problem| format!("{}: {problem}", shown(one)))?;
         }
         let documents = &documents;
-        for one in documents {
-            self.ask(Method::PUT, one).await?;
+        // A subscription needs its function, wherever in the file it is.
+        for kind in ["function", "subscription"] {
+            for one in documents.iter().filter(|one| one.kind == kind) {
+                self.ask(Method::PUT, one).await?;
+            }
         }
         let end = Instant::now() + PATIENCE;
         let mut is_well = true;
@@ -116,7 +123,7 @@ impl Client {
 
     /// Makes `code` a digest, as signalbox wants it.
     async fn code(&self, one: &mut Document, folder: &Path) -> Result<(), String> {
-        let Some(code) = one.spec["code"].as_str() else {
+        let Some(code) = one.spec["code"].as_str().filter(|_| one.kind == "function") else {
             return Ok(());
         };
         let code = code.to_string();
@@ -154,7 +161,7 @@ impl Client {
         Ok(())
     }
 
-    /// Deletes a function and waits until it is gone. Says whether it is.
+    /// Deletes a thing and waits until it is gone. Says whether it is.
     pub async fn delete(&self, one: &Document) -> Result<bool, String> {
         let mut now = self.ask(Method::DELETE, one).await?;
         let end = Instant::now() + PATIENCE;
@@ -170,7 +177,7 @@ impl Client {
         Ok(true)
     }
 
-    /// Prints one function in full.
+    /// Prints one thing in full.
     pub async fn show(&self, one: &Document) -> Result<(), String> {
         let now = self.ask(Method::GET, one).await?;
         let now = now.ok_or_else(|| format!("{}: there is no such thing", shown(one)))?;
@@ -178,9 +185,9 @@ impl Client {
         Ok(())
     }
 
-    /// Prints a line for each function of a tenant.
-    pub async fn list(&self, tenant: &str) -> Result<(), String> {
-        let mut next = Some(format!("/v1/tenants/{tenant}/function"));
+    /// Prints a line for each thing of one kind in a tenant.
+    pub async fn list(&self, kind: &str, tenant: &str) -> Result<(), String> {
+        let mut next = Some(format!("/v1/tenants/{tenant}/{kind}"));
         while let Some(path) = next {
             let Answer {
                 status,
@@ -201,12 +208,12 @@ impl Client {
     }
 }
 
-fn path(tenant: &str, name: &str) -> String {
-    format!("/v1/tenants/{tenant}/function/{name}")
+fn path(kind: &str, tenant: &str, name: &str) -> String {
+    format!("/v1/tenants/{tenant}/{kind}/{name}")
 }
 
 fn shown(one: &Document) -> String {
-    format!("function/{}", one.name)
+    format!("{}/{}", one.kind, one.name)
 }
 
 fn read(text: &str) -> Result<Value, String> {

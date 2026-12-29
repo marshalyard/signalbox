@@ -7,12 +7,12 @@ use serde_json::Value;
 use signalbox::client::{documents, Client, Document};
 use telegraph::tenant::DEFAULT;
 
-const FUNCTION: &str = "function/";
+const KINDS: [&str; 2] = ["function", "subscription"];
 const USAGE: &str = "usage:
   yard apply -f <file.yaml>
-  yard get function [--tenant <tenant>]
-  yard get function/<name> [--tenant <tenant>]
-  yard delete function/<name> [--tenant <tenant>]
+  yard get function|subscription [--tenant <tenant>]
+  yard get function|subscription/<name> [--tenant <tenant>]
+  yard delete function|subscription/<name> [--tenant <tenant>]
   yard --version | --help
 
 `code` in a file can name a file, as ./resize.wasm, or a tag, as resize:v1. It is pushed to goodshed, or
@@ -28,10 +28,16 @@ fn main() -> ExitCode {
         [ref rest @ .., "--tenant", tenant] => (rest, tenant),
         ref all => (all, DEFAULT),
     };
-    let one = |thing: &str| Document {
-        tenant: tenant.into(),
-        name: thing.strip_prefix(FUNCTION).unwrap_or_default().into(),
-        spec: Value::Null,
+    // What `function/resize` and the like name.
+    let one = |thing: &str| {
+        let (kind, name) = thing.split_once('/')?;
+        let kind = KINDS.into_iter().find(|known| *known == kind)?;
+        Some(Document {
+            kind,
+            tenant: tenant.into(),
+            name: name.into(),
+            spec: Value::Null,
+        })
     };
     let result = match *args {
         ["--version" | "-V"] => {
@@ -43,12 +49,16 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ["apply", "-f", path] => apply(path),
-        ["get", "function"] => ask(async |client| client.list(tenant).await.map(|()| true)),
-        ["get", thing] if thing.starts_with(FUNCTION) => {
-            ask(async |client| client.show(&one(thing)).await.map(|()| true))
+        ["get", kind] if KINDS.contains(&kind) => {
+            ask(async |client| client.list(kind, tenant).await.map(|()| true))
         }
-        ["delete", thing] if thing.starts_with(FUNCTION) => {
-            ask(async |client| client.delete(&one(thing)).await)
+        ["get", thing] if one(thing).is_some() => {
+            let one = one(thing).expect("checked");
+            ask(async |client| client.show(&one).await.map(|()| true))
+        }
+        ["delete", thing] if one(thing).is_some() => {
+            let one = one(thing).expect("checked");
+            ask(async |client| client.delete(&one).await)
         }
         _ => {
             eprintln!("{USAGE}");

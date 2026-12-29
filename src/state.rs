@@ -12,15 +12,17 @@ use telegraph::connection::{Claim, Feed, Id, Item, Refusal, Times};
 use telegraph::guard::{component, item_id, Guard};
 use telegraph::identity::Name;
 use telegraph::server::{answer, Reply};
-use telegraph::tenant::check_name;
+use telegraph::tenant::{check_name, DEFAULT};
 
 use crate::function::Function;
 use crate::metrics::Counts;
-use crate::store::{Reported, Store, Thing};
+use crate::store::{Reported, Spec, Store, Thing};
+use crate::subscription::Subscription;
 
 /// The components that are told what to run.
-const COMPONENTS: [&str; 1] = ["roundhouse"];
+const COMPONENTS: [&str; 2] = ["roundhouse", "pointsman"];
 const FUNCTION: &str = "function";
+const SUBSCRIPTION: &str = "subscription";
 /// The most things, and the most changes, that are given at once.
 const THINGS: usize = 1000;
 const CHANGES: usize = 100;
@@ -32,6 +34,8 @@ pub struct State {
     pub guard: Guard,
     /// Where roundhouse finds the code of tenants.
     registry: String,
+    /// Where pointsman reaches roundhouse.
+    roundhouse: String,
     /// What each component should hold.
     feeds: BTreeMap<&'static str, Feed>,
     /// Held while something changes, so that components are told in the order of the revisions.
@@ -63,10 +67,26 @@ fn wrong(problem: impl AsRef<str>) -> Reply {
     refuse(StatusCode::BAD_REQUEST, problem)
 }
 
-/// What a function is called everywhere. roundhouse owns functions, although they are kept here.
-fn function(tenant: &str, own: &str) -> Result<Name, Reply> {
-    let name = format!("roundhouse:{tenant}:{FUNCTION}/{own}");
+/// The component that owns a kind, as in names and permissions, and the word for it in actions.
+fn owner(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        SUBSCRIPTION => ("pointsman", "Subscription"),
+        _ => ("roundhouse", "Function"),
+    }
+}
+
+/// What a thing is called everywhere. Its component owns it, although it is kept here.
+fn thing_name(kind: &str, tenant: &str, own: &str) -> Result<Name, Reply> {
+    let name = format!("{}:{tenant}:{kind}/{own}", owner(kind).0);
     name.parse().map_err(|problem: String| wrong(problem))
+}
+
+fn function(tenant: &str, own: &str) -> Result<Name, Reply> {
+    thing_name(FUNCTION, tenant, own)
+}
+
+fn own_name(name: &Name) -> &str {
+    name.as_str().rsplit('/').next().unwrap_or_default()
 }
 
 fn item(name: &Name, thing: &Thing) -> Item {
@@ -82,12 +102,16 @@ impl State {
         mut store: Store,
         guard: Guard,
         registry: &str,
+        roundhouse: &str,
         times: Times,
     ) -> Result<Self, String> {
         let mut things = store.things()?;
         for (name, thing) in things.iter_mut().filter(|(_, thing)| !thing.draining) {
             // The registry moved. That is a change like any other, or no component would see it.
-            let item = thing.spec.item(registry, name.tenant());
+            let Spec::Function(spec) = &thing.spec else {
+                continue;
+            };
+            let item = spec.item(registry, name.tenant());
             if item != thing.item {
                 let after = Some((thing.spec.clone(), item));
                 *thing = store.save("the config of signalbox", name, Some(thing), after)?;
@@ -99,8 +123,9 @@ impl State {
                 identity: store.identity()?,
                 revision: store.revision()?,
             };
-            let its_own =
-                |(name, thing): &(&Name, &Thing)| name.component() == own && !thing.draining;
+            let its_own = |(name, thing): &(&Name, &Thing)| {
+                name.component() == own && !thing.draining && !thing.item.is_null()
+            };
             let items = things.iter().filter(its_own);
             let items = items.map(|(name, thing)| item(name, thing)).collect();
             let key = guard.identity().key.clone();
@@ -109,16 +134,71 @@ impl State {
                 reported.insert(own, last);
             }
         }
-        Ok(Self {
+        let state = Self {
             guard,
             registry: registry.into(),
+            roundhouse: roundhouse.trim_end_matches('/').into(),
             feeds,
             all: Mutex::new(All {
                 store,
                 things,
                 reported,
             }),
+        };
+        // What roundhouse has said before may let something go now.
+        state.release(&mut state.all())?;
+        Ok(state)
+    }
+
+    /// Where a function of this tenant is called.
+    fn url(&self, tenant: &str, function: &str) -> String {
+        match tenant {
+            DEFAULT => format!("{}/functions/{function}", self.roundhouse),
+            _ => format!("{}/tenants/{tenant}/functions/{function}", self.roundhouse),
+        }
+    }
+
+    /// Whether pointsman may be told this: roundhouse has the function, or pointsman delivers to it
+    /// already.
+    fn may_go(&self, all: &All, tenant: &str, spec: &Subscription, held: &Value) -> bool {
+        if held["url"] == self.url(tenant, &spec.to) {
+            return true;
+        }
+        let Ok(name) = function(tenant, &spec.to) else {
+            return false;
+        };
+        let Some(thing) = all.things.get(&name).filter(|thing| !thing.draining) else {
+            return false;
+        };
+        let id = item_id(&name);
+        all.reported.get(name.component()).is_some_and(|last| {
+            last.revision >= thing.revision
+                && reason(&last.refused, &id).is_none()
+                && reason(&last.working, &id).is_none()
         })
+    }
+
+    /// Tells pointsman of the subscriptions that were held back and need not be any more.
+    fn release(&self, all: &mut All) -> Result<(), String> {
+        let waiting = all.things.iter().filter_map(|(name, thing)| {
+            let Spec::Subscription(spec) = &thing.spec else {
+                return None;
+            };
+            let item = spec.item(&self.url(name.tenant(), &spec.to));
+            let goes = !thing.draining
+                && item != thing.item
+                && self.may_go(all, name.tenant(), spec, &thing.item);
+            goes.then(|| (name.clone(), item))
+        });
+        for (name, item) in waiting.collect::<Vec<_>>() {
+            let before = all.things.get(&name);
+            let spec = before.map(|thing| thing.spec.clone());
+            let after = spec.map(|spec| (spec, item));
+            let thing = all.store.save("signalbox", &name, before, after)?;
+            self.feeds[name.component()].set(self::item(&name, &thing))?;
+            all.things.insert(name, thing);
+        }
+        Ok(())
     }
 
     fn all(&self) -> MutexGuard<'_, All> {
@@ -143,88 +223,159 @@ impl State {
         all.find_map(|(own, feed)| its_own(own).then_some(feed))
     }
 
-    /// Makes or replaces a function. Says whether it is new, and what is there now. `check` looks at the
+    /// Makes or replaces a thing. Says whether it is new, and what is there now. `check` looks at the
     /// revision of what was there.
     pub fn put(
         &self,
         caller: &Name,
+        kind: &str,
         tenant: &str,
         own: &str,
         fields: &[u8],
         check: impl FnOnce(Option<u64>) -> Result<(), Reply>,
     ) -> Result<(bool, Value), Reply> {
-        let name = function(tenant, own)?;
-        self.allowed(caller, "roundhouse:PutFunction", &name)?;
+        let name = thing_name(kind, tenant, own)?;
+        let (component, word) = owner(kind);
+        self.allowed(caller, &format!("{component}:Put{word}"), &name)?;
         // Both become a part of an address.
         check_name(own).map_err(wrong)?;
         check_name(tenant).map_err(|problem| wrong(format!("tenant: {problem}")))?;
-        let spec = Function::read(fields).map_err(wrong)?;
+        let spec = match kind {
+            SUBSCRIPTION => {
+                let spec = Subscription::read(fields).map_err(wrong)?;
+                // Or one could have a function called that they may not call.
+                let target = function(tenant, &spec.to)?;
+                self.allowed(caller, "roundhouse:CallFunction", &target)?;
+                Spec::Subscription(spec)
+            }
+            _ => Spec::Function(Function::read(fields).map_err(wrong)?),
+        };
         let mut all = self.all();
-        let All { store, things, .. } = &mut *all;
-        let before = things.get(&name);
+        let before = all.things.get(&name);
         let there = before.filter(|thing| !thing.draining);
         check(there.map(|thing| thing.revision))?;
         let is_new = there.is_none();
         if there.is_none_or(|thing| thing.spec != spec) {
-            let item = spec.item(&self.registry, tenant);
-            let saved = store.save(caller.as_str(), &name, before, Some((spec, item)));
+            let held = before.map_or(Value::Null, |thing| thing.item.clone());
+            let item = match &spec {
+                Spec::Function(spec) => spec.item(&self.registry, tenant),
+                Spec::Subscription(spec) => {
+                    let target = all.things.get(&function(tenant, &spec.to)?);
+                    if target.is_none_or(|thing| thing.draining) {
+                        let to = &spec.to;
+                        let problem = format!("there is no function `{to}` in tenant `{tenant}`");
+                        return Err(wrong(problem));
+                    }
+                    if self.may_go(&all, tenant, spec, &held) {
+                        spec.item(&self.url(tenant, &spec.to))
+                    } else {
+                        // pointsman keeps what it has until then.
+                        held.clone()
+                    }
+                }
+            };
+            let before = all.things.get(&name).cloned();
+            let after = Some((spec, item));
+            let saved = all
+                .store
+                .save(caller.as_str(), &name, before.as_ref(), after);
             let thing = saved.map_err(failed)?;
-            self.feeds[name.component()]
-                .set(self::item(&name, &thing))
-                .map_err(failed)?;
-            things.insert(name.clone(), thing);
+            // Also what it had before, when it is to keep that for now: it then knows of this change.
+            if !thing.item.is_null() {
+                self.feeds[name.component()]
+                    .set(self::item(&name, &thing))
+                    .map_err(failed)?;
+            }
+            all.things.insert(name.clone(), thing);
         }
         Ok((is_new, self.show(&all, &name).ok_or_else(missing)?))
     }
 
-    /// Has a function deleted. It is there until its component has let go of it.
+    /// Has a thing deleted. It is there until its component has let go of it.
     pub fn delete(
         &self,
         caller: &Name,
+        kind: &str,
         tenant: &str,
         own: &str,
         check: impl FnOnce(Option<u64>) -> Result<(), Reply>,
     ) -> Result<Value, Reply> {
-        let name = function(tenant, own)?;
-        self.allowed(caller, "roundhouse:DeleteFunction", &name)?;
+        let name = thing_name(kind, tenant, own)?;
+        let (component, word) = owner(kind);
+        self.allowed(caller, &format!("{component}:Delete{word}"), &name)?;
         let mut all = self.all();
-        let All { store, things, .. } = &mut *all;
-        let thing = things.get_mut(&name).ok_or_else(missing)?;
+        let thing = all.things.get(&name).cloned().ok_or_else(missing)?;
         check(Some(thing.revision))?;
+        if kind == FUNCTION {
+            if let Some(by) = self.subscribed(&all, tenant, own) {
+                let problem = format!("subscription/{by} delivers to it; delete that first");
+                return Err(refuse(StatusCode::CONFLICT, problem));
+            }
+        }
         if !thing.draining {
-            let saved = store.save(caller.as_str(), &name, Some(thing), None);
+            let saved = all.store.save(caller.as_str(), &name, Some(&thing), None);
             let gone = saved.map_err(failed)?;
-            self.feeds[name.component()]
-                .remove(&item_id(&name), gone.revision)
-                .map_err(failed)?;
-            *thing = gone;
+            let is_held = !gone.item.is_null();
+            if is_held {
+                self.feeds[name.component()]
+                    .remove(&item_id(&name), gone.revision)
+                    .map_err(failed)?;
+            }
+            all.things.insert(name.clone(), gone);
+            let shown = self.show(&all, &name).ok_or_else(missing)?;
+            // Its component never heard of it, so there is nothing to wait for.
+            if !is_held {
+                all.store.forget(&name).map_err(failed)?;
+                all.things.remove(&name);
+            }
+            return Ok(shown);
         }
         self.show(&all, &name).ok_or_else(missing)
     }
 
-    pub fn get(&self, caller: &Name, tenant: &str, own: &str) -> Result<Value, Reply> {
-        let name = function(tenant, own)?;
-        self.allowed(caller, "roundhouse:ReadFunction", &name)?;
+    /// A subscription that names this function, or still delivers to it.
+    fn subscribed(&self, all: &All, tenant: &str, function: &str) -> Option<String> {
+        let url = self.url(tenant, function);
+        let found = all.things.iter().find(|(name, thing)| {
+            let Spec::Subscription(spec) = &thing.spec else {
+                return false;
+            };
+            name.tenant() == tenant && (spec.to == function || thing.item["url"] == url)
+        });
+        found.map(|(name, _)| own_name(name).to_string())
+    }
+
+    pub fn get(&self, caller: &Name, kind: &str, tenant: &str, own: &str) -> Result<Value, Reply> {
+        let name = thing_name(kind, tenant, own)?;
+        let (component, word) = owner(kind);
+        self.allowed(caller, &format!("{component}:Read{word}"), &name)?;
         self.show(&self.all(), &name).ok_or_else(missing)
     }
 
-    /// The functions of a tenant that come after the one called `after`.
-    pub fn list(&self, caller: &Name, tenant: &str, after: &str) -> Result<Page, Reply> {
-        let whole = format!("roundhouse:{tenant}:{FUNCTION}");
+    /// The things of one kind in a tenant that come after the one called `after`.
+    pub fn list(
+        &self,
+        caller: &Name,
+        kind: &str,
+        tenant: &str,
+        after: &str,
+    ) -> Result<Page, Reply> {
+        let (component, word) = owner(kind);
+        let whole = format!("{component}:{tenant}:{kind}");
         let whole: Name = whole.parse().map_err(|problem: String| wrong(problem))?;
-        self.allowed(caller, "roundhouse:ReadFunction", &whole)?;
+        self.allowed(caller, &format!("{component}:Read{word}"), &whole)?;
         let start = match after {
             "" => Bound::Excluded(whole.clone()),
-            after => Bound::Excluded(function(tenant, after)?),
+            after => Bound::Excluded(thing_name(kind, tenant, after)?),
         };
         let all = self.all();
-        let same = |name: &&Name| name.tenant() == tenant && name.kind() == FUNCTION;
+        let same = |name: &&Name| {
+            name.component() == component && name.tenant() == tenant && name.kind() == kind
+        };
         let mut names = all.things.range((start, Bound::Unbounded));
         let mut names = names.by_ref().map(|(name, _)| name).take_while(same);
         let some: Vec<&Name> = names.by_ref().take(THINGS).collect();
-        let last = some
-            .last()
-            .and_then(|name| name.as_str().rsplit('/').next());
+        let last = some.last().map(|name| own_name(name));
         let more = names.next().and(last).map(String::from);
         let shown = some.iter().filter_map(|name| self.show(&all, name));
         Ok((shown.collect(), more))
@@ -300,6 +451,13 @@ impl State {
 
     /// What became of a thing.
     fn status(&self, all: &All, name: &Name, thing: &Thing) -> Value {
+        if let Spec::Subscription(spec) = &thing.spec {
+            let wanted = spec.item(&self.url(name.tenant(), &spec.to));
+            if !thing.draining && thing.item != wanted {
+                let why = format!("waits for function/{}", spec.to);
+                return json!({"state": "pending", "reason": why});
+            }
+        }
         let own = name.component();
         let seen = self.feeds[own].seen();
         let away = if seen.mismatch.is_some() {
@@ -366,9 +524,7 @@ impl State {
             return Ok(());
         };
         let All {
-            store,
-            things,
-            reported,
+            store, reported, ..
         } = &mut *all;
         // Most reports say the same as the last, and writing each would wear the disk.
         let is_same = reported.get(own).is_some_and(|last| {
@@ -380,6 +536,12 @@ impl State {
             let last = store.report(own, revision, seen.refused, seen.working)?;
             reported.insert(own, last);
         }
+        self.release(&mut all)?;
+        let All {
+            store,
+            things,
+            reported,
+        } = &mut *all;
         let Some(last) = reported.get(own) else {
             return Ok(());
         };
@@ -412,8 +574,14 @@ impl State {
     pub fn counts(&self) -> Counts {
         let all = self.all();
         let components = self.feeds.iter();
+        let count = |kind: &str| {
+            let there = all.things.iter();
+            let there = there.filter(|(name, thing)| name.kind() == kind && !thing.draining);
+            there.count()
+        };
         Counts {
-            functions: all.things.values().filter(|thing| !thing.draining).count(),
+            functions: count(FUNCTION),
+            subscriptions: count(SUBSCRIPTION),
             revision: all.store.revision().unwrap_or(0),
             components: components
                 .map(|(own, feed)| (*own, feed.seen().connected))

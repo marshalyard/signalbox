@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::Serialize;
 use serde_json::Value;
 use telegraph::connection::Refusal;
 use telegraph::identity::Name;
@@ -11,6 +12,7 @@ pub use telegraph::store::Change;
 use telegraph::store::{self, CHANGES, IDENTITY};
 
 use crate::function::Function;
+use crate::subscription::Subscription;
 
 const TABLES: &str = "
     CREATE TABLE things (
@@ -34,10 +36,19 @@ const TABLES: &str = "
 
 pub struct Store(Connection);
 
+/// What a person wrote. The kind is in the name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Spec {
+    Function(Function),
+    Subscription(Subscription),
+}
+
 /// Something that was declared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Thing {
-    pub spec: Function,
+    pub spec: Spec,
+    /// What its component is told. Null while it is held back.
     pub item: Value,
     /// Of its last change.
     pub revision: u64,
@@ -74,15 +85,20 @@ impl Store {
         let mut things = BTreeMap::new();
         for row in all.query_map([], read).map_err(text)? {
             let (name, spec, item, revision, draining) = row.map_err(text)?;
-            let wrong = |problem: String| format!("the stored {name} is wrong: {problem}");
-            let spec = serde_json::from_value(spec).map_err(|p| wrong(p.to_string()))?;
+            let wrong = |problem: String| format!("a stored name is wrong: {problem}");
+            let name: Name = name.parse().map_err(wrong)?;
+            let spec = match name.kind() {
+                "subscription" => serde_json::from_value(spec).map(Spec::Subscription),
+                _ => serde_json::from_value(spec).map(Spec::Function),
+            };
+            let spec = spec.map_err(|p| format!("the stored {name} is wrong: {p}"))?;
             let thing = Thing {
                 spec,
                 item,
                 revision,
                 draining,
             };
-            things.insert(name.parse().map_err(wrong)?, thing);
+            things.insert(name, thing);
         }
         Ok(things)
     }
@@ -94,9 +110,9 @@ impl Store {
         who: &str,
         name: &Name,
         before: Option<&Thing>,
-        after: Option<(Function, Value)>,
+        after: Option<(Spec, Value)>,
     ) -> Result<Thing, String> {
-        let shown = |spec: &Function| serde_json::json!(spec);
+        let shown = |spec: &Spec| serde_json::json!(spec);
         // One that drains was deleted for whoever asks.
         let was = before.filter(|b| !b.draining).map(|b| shown(&b.spec));
         let is = after.as_ref().map(|(spec, _)| shown(spec));
@@ -106,7 +122,9 @@ impl Store {
         let draining = after.is_none();
         let kept = || before.map(|b| (b.spec.clone(), b.item.clone()));
         let (spec, item) = after.or_else(kept).ok_or("there is nothing to delete")?;
-        let columns = params![name.as_str(), shown(&spec), item, revision, draining];
+        // As text, or SQLite would take a `null` for no value at all.
+        let text_of = item.to_string();
+        let columns = params![name.as_str(), shown(&spec), text_of, revision, draining];
         let put = "INSERT OR REPLACE INTO things VALUES (?1, ?2, ?3, ?4, ?5)";
         change.execute(put, columns).map_err(text)?;
         change.commit().map_err(text)?;

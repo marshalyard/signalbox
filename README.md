@@ -4,8 +4,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 
 You tell signalbox what should exist, and it keeps the components matching that. `yard` is its command.
 
-> **Status: being built.** Functions work: `yard` pushes their code, and what you declare here runs on roundhouse.
-> Subscriptions, destinations, quotas and usage are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
+> **Status: being built.** Functions and subscriptions work: `yard` pushes the code, what you declare here runs on
+> roundhouse, and pointsman sends it the events that match. Destinations outside, quotas and usage are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
 > covers the whole.
 
 ## Set it up
@@ -17,7 +17,9 @@ The image is `ghcr.io/marshalyard/signalbox`, with `yard` in it as well.
 
 1. signalbox needs [stationmaster](https://github.com/marshalyard/stationmaster): set `stationmaster` in its file, start
    it, and register the key that it prints as a `Component`.
-2. Give [roundhouse](https://github.com/marshalyard/roundhouse#with-signalbox) a `signalbox:` section with that key.
+2. Give [roundhouse](https://github.com/marshalyard/roundhouse#with-signalbox) and
+   [pointsman](https://github.com/marshalyard/pointsman#with-signalbox) a `signalbox:` section with that key.
+3. Set `roundhouse` in signalbox's file to where pointsman reaches it.
 
 ## Use it
 
@@ -50,6 +52,27 @@ env: { API_KEY: "${API_KEY}" }
 - **After restoring a backup** run `signalbox restored <config.yaml>`. Components then change nothing until an operator
   sends `POST /v1/component/roundhouse/accept`.
 
+## Subscriptions
+
+A subscription says which events a function gets:
+
+```yaml
+kind: Subscription
+tenant: shop
+name: orders-to-resize
+match: { type: "order.*", source: "/shop" }   # or a list: an event that fits several is delivered once
+to: resize                                    # a function of the same tenant
+retry: { max_attempts: 10 }                   # also concurrency, timeout and dead_letter_max_size
+```
+
+- **One file can declare both,** in any order. pointsman hears of a subscription once roundhouse has the function, so
+  no event goes to a function that is not there. When a subscription moves to another function, the old one gets the
+  events until the new one is ready.
+- **Delete the subscription before its function.** `yard delete subscription/…` delivers what waits first, and a
+  function that one delivers to cannot be deleted.
+- **Making one takes two permissions:** `pointsman:PutSubscription` on it, and `roundhouse:CallFunction` on the
+  function.
+
 ## Limits for now
 
 Let only people whom you trust create functions:
@@ -59,14 +82,14 @@ Let only people whom you trust create functions:
 
 ## API
 
-As the [conventions](https://marshalyard.github.io/docs/architecture/api.html) say: `function` in a tenant, `changes` of
-a tenant, and `component` for operators. `DELETE` answers `202`, and the function is `draining` until roundhouse has let
-go of it.
+As the [conventions](https://marshalyard.github.io/docs/architecture/api.html) say: `function` and `subscription` in a
+tenant, `changes` of a tenant, and `component` for operators. `DELETE` answers `202`, and what is deleted is `draining`
+until its component has let go of it: roundhouse of a function, pointsman of a subscription.
 
 | State | Meaning |
 |---|---|
-| `pending` | roundhouse has not taken it yet; `reason` says why |
-| `live` | roundhouse has it |
-| `refused` | roundhouse refused it, and goes on with what it had |
-| `draining` | deleted, and roundhouse has not let go of it yet |
-| `unknown` | roundhouse is not connected; `last` is what it was, `since` when that was first known |
+| `pending` | its component has not taken it yet; `reason` says why, such as `waits for function/resize` |
+| `live` | its component has it |
+| `refused` | its component refused it, and goes on with what it had |
+| `draining` | deleted, and its component has not let go of it yet |
+| `unknown` | its component is not connected; `last` is what it was, `since` when that was first known |

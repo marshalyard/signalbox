@@ -6,6 +6,8 @@ storage:
   path: ./target/storage        # default /var/lib/signalbox; holds the database and the key
 # Where roundhouse finds code that is named without a registry, as in `resize@sha256:…`.
 registry: goodshed:8070
+# Where pointsman reaches roundhouse, to deliver what a subscription matches.
+roundhouse: http://roundhouse:8090
 stationmaster:
   url: http://localhost:8060
   public_key: "…"               # stationmaster writes it to its log when it starts

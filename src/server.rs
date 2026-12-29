@@ -41,12 +41,25 @@ struct Shared {
 /// What a path names.
 #[derive(Debug, PartialEq, Eq)]
 enum Target<'a> {
-    Functions { tenant: &'a str },
-    Function { tenant: &'a str, name: &'a str },
-    Changes { tenant: &'a str },
+    Things {
+        kind: &'a str,
+        tenant: &'a str,
+    },
+    Thing {
+        kind: &'a str,
+        tenant: &'a str,
+        name: &'a str,
+    },
+    Changes {
+        tenant: &'a str,
+    },
     Components,
-    Component { name: &'a str },
-    Accept { name: &'a str },
+    Component {
+        name: &'a str,
+    },
+    Accept {
+        name: &'a str,
+    },
 }
 
 impl Server {
@@ -147,21 +160,21 @@ fn perform(state: &State, caller: &Name, head: &Parts, body: &[u8]) -> Result<Re
         target.ok_or_else(|| answer(StatusCode::NOT_FOUND, "there is nothing at this path"))?;
     let unchanged = |revision| unchanged(head, revision);
     Ok(match (&target, &head.method) {
-        (Target::Functions { tenant }, &Method::GET) => {
-            page(path, state.list(caller, tenant, after(head)?)?)
+        (Target::Things { kind, tenant }, &Method::GET) => {
+            page(path, state.list(caller, kind, tenant, after(head)?)?)
         }
-        (Target::Function { tenant, name }, &Method::GET) => {
-            json(StatusCode::OK, &state.get(caller, tenant, name)?)
+        (Target::Thing { kind, tenant, name }, &Method::GET) => {
+            json(StatusCode::OK, &state.get(caller, kind, tenant, name)?)
         }
-        (Target::Function { tenant, name }, &Method::PUT) => {
-            match state.put(caller, tenant, name, body, unchanged)? {
+        (Target::Thing { kind, tenant, name }, &Method::PUT) => {
+            match state.put(caller, kind, tenant, name, body, unchanged)? {
                 (true, value) => json(StatusCode::CREATED, &value),
                 (false, value) => json(StatusCode::OK, &value),
             }
         }
-        (Target::Function { tenant, name }, &Method::DELETE) => {
+        (Target::Thing { kind, tenant, name }, &Method::DELETE) => {
             // Not finished: its component has to let go of it.
-            let value = state.delete(caller, tenant, name, unchanged)?;
+            let value = state.delete(caller, kind, tenant, name, unchanged)?;
             json(StatusCode::ACCEPTED, &value)
         }
         (Target::Changes { tenant }, &Method::GET) => {
@@ -183,7 +196,7 @@ fn perform(state: &State, caller: &Name, head: &Parts, body: &[u8]) -> Result<Re
         (target, _) => {
             let allow = match target {
                 Target::Accept { .. } => "POST",
-                Target::Function { .. } => "GET, PUT, DELETE",
+                Target::Thing { .. } => "GET, PUT, DELETE",
                 _ => "GET",
             };
             let answer = answer(StatusCode::METHOD_NOT_ALLOWED, "not with this method");
@@ -198,8 +211,12 @@ fn target(path: &str) -> Option<Target<'_>> {
         return None;
     }
     Some(match parts[..] {
-        ["tenants", tenant, "function"] => Target::Functions { tenant },
-        ["tenants", tenant, "function", name] => Target::Function { tenant, name },
+        ["tenants", tenant, kind @ ("function" | "subscription")] => {
+            Target::Things { kind, tenant }
+        }
+        ["tenants", tenant, kind @ ("function" | "subscription"), name] => {
+            Target::Thing { kind, tenant, name }
+        }
         ["tenants", tenant, "changes"] => Target::Changes { tenant },
         ["component"] => Target::Components,
         ["component", name] => Target::Component { name },
