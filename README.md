@@ -5,11 +5,13 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 You tell signalbox what should exist, and it keeps the components matching that. `yard` is its command.
 
 > **Status: being built.** Functions work: what you declare here runs on roundhouse. Pushing code, subscriptions,
-> destinations, quotas and usage are missing, and [trainset](https://github.com/marshalyard/trainset) does not install
-> it yet. The [design](https://marshalyard.github.io/docs/design/signalbox.html) covers the
-> whole.
+> destinations, quotas and usage are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
+> covers the whole.
 
 ## Set it up
+
+[trainset](https://github.com/marshalyard/trainset) installs signalbox and connects roundhouse to it, and its README
+shows how to [run `yard` there](https://github.com/marshalyard/trainset#declare-functions). To set it up by hand:
 
 The image is `ghcr.io/marshalyard/signalbox`, with `yard` in it as well.
 
