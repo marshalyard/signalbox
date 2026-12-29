@@ -6,7 +6,7 @@ use std::path::Path;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::Value;
-use telegraph::connection::Refusal;
+use telegraph::connection::{Refusal, Used};
 use telegraph::identity::Name;
 pub use telegraph::store::Change;
 use telegraph::store::{self, CHANGES, IDENTITY};
@@ -33,6 +33,32 @@ const TABLES: &str = "
         since TEXT NOT NULL
     ) STRICT, WITHOUT ROWID;
 ";
+
+const USAGE: &str = "
+    -- The last total that was seen of each run, to tell what is new in the next.
+    CREATE TABLE runs (
+        component TEXT NOT NULL,
+        run TEXT NOT NULL,
+        tenant TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        measure TEXT NOT NULL,
+        total INTEGER NOT NULL,
+        seen TEXT NOT NULL,
+        PRIMARY KEY (component, run, tenant, resource, measure)
+    ) STRICT, WITHOUT ROWID;
+    -- What was used on each day, in UTC.
+    CREATE TABLE usage (
+        tenant TEXT NOT NULL,
+        day TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        measure TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        PRIMARY KEY (tenant, day, resource, measure)
+    ) STRICT, WITHOUT ROWID;
+";
+
+/// How many days of usage are kept, with the current one.
+pub const DAYS: u32 = 90;
 
 pub struct Store(Connection);
 
@@ -71,7 +97,7 @@ impl Store {
     /// until this one ends, as each keeps in memory what is in it.
     pub fn open(directory: &Path) -> Result<Self, String> {
         let path = directory.join("signalbox.db");
-        let versions: &[&[&str]] = &[&[IDENTITY, TABLES, CHANGES]];
+        let versions: &[&[&str]] = &[&[IDENTITY, TABLES, CHANGES], &[USAGE]];
         store::open(&path, "signalbox", versions).map(Self)
     }
 
@@ -186,6 +212,63 @@ impl Store {
         };
         let last = self.0.query_row(last, [component], read).optional();
         last.map_err(text)
+    }
+
+    /// Adds to the sums of `today`, such as `now` or `2026-03-10`, what the totals of `component` have
+    /// grown by since they were last seen. So a total that comes again adds nothing.
+    pub fn count(&mut self, component: &str, used: &[Used], today: &str) -> Result<(), String> {
+        let change = self.0.transaction().map_err(text)?;
+        for Used { run, total } in used {
+            let of = params![component, run, total.tenant, total.resource, total.measure];
+            let last = "SELECT total FROM runs WHERE component = ?1 AND run = ?2 AND tenant = ?3
+                        AND resource = ?4 AND measure = ?5";
+            let last = change.query_row(last, of, |row| row.get::<_, u64>(0));
+            let last = last.optional().map_err(text)?.unwrap_or(0);
+            let Some(more @ 1..) = total.number.checked_sub(last) else {
+                continue;
+            };
+            let columns = params![
+                component,
+                run,
+                total.tenant,
+                total.resource,
+                total.measure,
+                total.number,
+                today
+            ];
+            let put = "INSERT OR REPLACE INTO runs VALUES (?1, ?2, ?3, ?4, ?5, ?6, date(?7))";
+            change.execute(put, columns).map_err(text)?;
+            let columns = params![total.tenant, today, total.resource, total.measure, more];
+            let add = "INSERT INTO usage VALUES (?1, date(?2), ?3, ?4, ?5)
+                       ON CONFLICT DO UPDATE SET number = number + excluded.number";
+            change.execute(add, columns).map_err(text)?;
+            // A component has one run at a time, so one that has been quiet for a day has ended.
+            let ended = "DELETE FROM runs WHERE component = ?1 AND run != ?2
+                         AND seen < date(?3, '-1 day')";
+            let columns = params![component, run, today];
+            change.execute(ended, columns).map_err(text)?;
+        }
+        let old = "DELETE FROM usage WHERE day <= date(?1, ?2)";
+        let columns = params![today, format!("-{DAYS} days")];
+        change.execute(old, columns).map_err(text)?;
+        change.commit().map_err(text)
+    }
+
+    /// What a tenant used over the `days` that end with `today`, as resource, measure and number.
+    pub fn used(
+        &self,
+        tenant: &str,
+        days: u32,
+        today: &str,
+    ) -> Result<Vec<(String, String, u64)>, String> {
+        let sums = "SELECT resource, measure, sum(number) FROM usage
+                    WHERE tenant = ?1 AND day > date(?2, ?3) AND day <= date(?2)
+                    GROUP BY resource, measure ORDER BY resource, measure";
+        let mut sums = self.0.prepare(sums).map_err(text)?;
+        let columns = params![tenant, today, format!("-{days} days")];
+        let read = |row: &Row<'_>| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
+        let rows = sums.query_map(columns, read).map_err(text)?;
+        rows.collect::<Result<_, _>>().map_err(text)
     }
 
     pub fn identity(&self) -> Result<String, String> {

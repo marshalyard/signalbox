@@ -21,11 +21,13 @@ use tokio::net::TcpListener;
 
 use crate::metrics::Metrics;
 use crate::state::{failed, Page, State};
+use crate::store::DAYS;
 
 /// Further connections wait to be accepted.
 const MAX_CONNECTIONS: usize = 128;
 const MAX_BODY: usize = 256 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_DAYS: u32 = 7;
 
 pub struct Server {
     listener: TcpListener,
@@ -51,6 +53,9 @@ enum Target<'a> {
         name: &'a str,
     },
     Changes {
+        tenant: &'a str,
+    },
+    Usage {
         tenant: &'a str,
     },
     Components,
@@ -186,6 +191,9 @@ fn perform(state: &State, caller: &Name, head: &Parts, body: &[u8]) -> Result<Re
             };
             page(path, state.changes(caller, tenant, after.into())?)
         }
+        (Target::Usage { tenant }, &Method::GET) => {
+            json(StatusCode::OK, &state.usage(caller, tenant, days(head)?)?)
+        }
         (Target::Components, &Method::GET) => json(StatusCode::OK, &state.components(caller)?),
         (Target::Component { name }, &Method::GET) => {
             json(StatusCode::OK, &state.component(caller, name)?)
@@ -218,6 +226,7 @@ fn target(path: &str) -> Option<Target<'_>> {
             Target::Thing { kind, tenant, name }
         }
         ["tenants", tenant, "changes"] => Target::Changes { tenant },
+        ["tenants", tenant, "usage"] => Target::Usage { tenant },
         ["component"] => Target::Components,
         ["component", name] => Target::Component { name },
         ["component", name, "accept"] => Target::Accept { name },
@@ -235,6 +244,19 @@ fn after(head: &Parts) -> Result<&str, Reply> {
         .strip_prefix("after=")
         .filter(|after| !after.contains('&'));
     after.ok_or_else(|| answer(StatusCode::BAD_REQUEST, problem))
+}
+
+/// What follows `?days=`: over how many days, with today, usage is summed.
+fn days(head: &Parts) -> Result<u32, Reply> {
+    let Some(query) = head.uri.query() else {
+        return Ok(DEFAULT_DAYS);
+    };
+    let days = query
+        .strip_prefix("days=")
+        .and_then(|days| days.parse().ok());
+    let days = days.filter(|days| (1..=DAYS).contains(days));
+    let problem = format!("the query can only be `days=`, from 1 to {DAYS}");
+    days.ok_or_else(|| answer(StatusCode::BAD_REQUEST, &problem))
 }
 
 /// Refuses a change of what has changed since the caller has read it, if it says what it has read.

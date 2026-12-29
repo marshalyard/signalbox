@@ -49,6 +49,14 @@ struct Running {
     follow: JoinHandle<()>,
 }
 
+fn well() -> Health {
+    Health {
+        ready: true,
+        reason: String::new(),
+        version: "1.0.0".into(),
+    }
+}
+
 /// Something that answers `/readyz` as the test says.
 pub struct Ready {
     pub address: String,
@@ -261,7 +269,21 @@ impl Yard {
 
     /// One that also says how it is: what is in `health` at the time.
     pub async fn roundhouse_saying(&self, health: Arc<Mutex<Health>>) -> Roundhouse {
-        self.component("roundhouse", "function", "roundhouse", Some(health))
+        let says = Some((health, Usage::default()));
+        self.component("roundhouse", "function", "roundhouse", says)
+            .await
+    }
+
+    /// One that reports what is counted in `usage`.
+    pub async fn roundhouse_counting(&self, usage: &Usage) -> Roundhouse {
+        let says = Some((Arc::new(Mutex::new(well())), usage.clone()));
+        self.component("roundhouse", "function", "roundhouse", says)
+            .await
+    }
+
+    pub async fn pointsman_counting(&self, usage: &Usage) -> Roundhouse {
+        let says = Some((Arc::new(Mutex::new(well())), usage.clone()));
+        self.component("pointsman", "subscription", "pointsman", says)
             .await
     }
 
@@ -276,7 +298,7 @@ impl Yard {
         own: &str,
         kind: &'static str,
         folder: &str,
-        health: Option<Arc<Mutex<Health>>>,
+        says: Option<(Arc<Mutex<Health>>, Usage)>,
     ) -> Roundhouse {
         let identity = format!("stationmaster::component/{own}");
         let identity = self.station.identity(&identity);
@@ -297,9 +319,9 @@ impl Yard {
         std::fs::create_dir_all(&path).unwrap();
         let copy = path.join("signalbox.json");
         let mut follower = Follower::open(server, copy, fake.clone()).await.unwrap();
-        if let Some(health) = health {
+        if let Some((health, usage)) = says {
             let now = move || health.lock().unwrap().clone();
-            follower = follower.telling(now, Usage::default());
+            follower = follower.telling(now, usage);
         }
         Roundhouse {
             fake,

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::registry::{digest, Registry};
 use common::{may, Ready, Yard, DEV, DIGEST, OPS, RESIZE};
-use telegraph::connection::Health;
+use telegraph::connection::{Health, Usage};
 use telegraph::testing::{Stationmaster, TIMES};
 
 /// Another signalbox as a program, which knows the same people.
@@ -449,4 +449,48 @@ async fn yard_shows_how_every_component_is() {
     let refused = said(&refused, 1);
     assert!(refused.contains("403"), "{refused}");
     assert!(!refused.contains("roundhouse "), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn yard_shows_what_a_tenant_used() {
+    let mut yard = Yard::new().await;
+    yard.may(DEV, &["signalbox:ReadUsage"], "signalbox:shop:usage");
+    yard.station.settled().await;
+    let address = yard.address.clone();
+    let shown = async |args: &[&str], code| said(&ask(&yard, &address, args).await, code);
+    let nothing = shown(&["usage", "--tenant", "shop"], 0).await;
+    assert_eq!(nothing, "nothing was used in the last 7 days\n");
+
+    let calls = Usage::default();
+    calls.add("shop", "function/resize", "calls", 1204);
+    calls.add("shop", "function/resize", "failed", 3);
+    calls.add("shop", "function/resize", "run_ms", 41_200);
+    let _roundhouse = yard.roundhouse_counting(&calls).await;
+    let events = Usage::default();
+    events.add("shop", "", "received", 1210);
+    events.add("shop", "subscription/orders", "delivered", 1198);
+    events.add("shop", "subscription/orders", "failed_attempts", 5);
+    let _pointsman = yard.pointsman_counting(&events).await;
+
+    let expected = "\
+function/resize           1204 calls, 3 failed, 0 throttled, 41 s of run time
+subscription/orders       1198 delivered, 5 failed attempts, 0 dead-lettered
+events received           1210
+";
+    let start = Instant::now();
+    loop {
+        let now = shown(&["usage", "--since", "30d", "--tenant", "shop"], 0).await;
+        if now == expected {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{now}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for wrong in ["0d", "91d", "7", "d", "-1d"] {
+        let said = shown(&["usage", "--tenant", "shop", "--since", wrong], 1).await;
+        assert!(said.contains("--since"), "{said}");
+    }
+    // Another tenant's is not theirs to see.
+    let refused = shown(&["usage", "--tenant", "other"], 1).await;
+    assert!(refused.contains("403"), "{refused}");
 }

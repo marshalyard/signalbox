@@ -20,6 +20,7 @@ use crate::health::{said, Watch};
 use crate::metrics::Counts;
 use crate::store::{Reported, Spec, Store, Thing};
 use crate::subscription::Subscription;
+use crate::usage::accepted;
 
 /// The components that are told what to run.
 const COMPONENTS: [&str; 2] = ["roundhouse", "pointsman"];
@@ -407,6 +408,21 @@ impl State {
         Ok((json!(some), last.filter(|_| is_more)))
     }
 
+    /// What a tenant used over the last `days`, with today.
+    pub fn usage(&self, caller: &Name, tenant: &str, days: u32) -> Result<Value, Reply> {
+        let record = format!("signalbox:{tenant}:usage");
+        let record: Name = record.parse().map_err(|problem: String| wrong(problem))?;
+        self.allowed(caller, "signalbox:ReadUsage", &record)?;
+        let used = self.all().store.used(tenant, days, "now").map_err(failed)?;
+        let mut resources: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+        for (resource, measure, number) in used {
+            let used = resources.entry(resource).or_default();
+            used.insert(measure, number.into());
+        }
+        let shown = |(resource, used)| json!({"resource": resource, "used": used});
+        Ok(resources.into_iter().map(shown).collect())
+    }
+
     fn may_do(&self, caller: &Name, action: &str, own: &str) -> Result<(), Reply> {
         let name = format!("signalbox::component/{own}");
         let name: Name = name.parse().map_err(|problem: String| wrong(problem))?;
@@ -556,6 +572,11 @@ impl State {
     fn heard(&self, own: &'static str) -> Result<(), String> {
         let seen = self.feeds[own].seen();
         self.watch.note(own, said(own, &seen));
+        let used = accepted(own, self.feeds[own].take_used());
+        if !used.is_empty() {
+            // What cannot be written now is in the next total.
+            self.all().store.count(own, &used, "now")?;
+        }
         let mut all = self.all();
         let seen = self.feeds[own].seen();
         let Some(revision) = seen.revision else {

@@ -202,6 +202,53 @@ impl Client {
         Ok(is_well)
     }
 
+    /// Prints what a tenant used over the last `days`.
+    pub async fn usage(&self, tenant: &str, days: u32) -> Result<bool, String> {
+        let path = format!("/v1/tenants/{tenant}/usage?days={days}");
+        let Answer { status, text, .. } = self.signalbox.send(Method::GET, &path, "").await?;
+        if !status.is_success() {
+            return Err(format!("{text} ({})", status.as_u16()));
+        }
+        let all = read(&text)?;
+        let mut all: Vec<&Value> = all.as_array().into_iter().flatten().collect();
+        if all.is_empty() {
+            println!("nothing was used in the last {days} days");
+        }
+        // What is the tenant's as a whole comes last.
+        all.sort_by_key(|one| one["resource"] == "");
+        for one in all {
+            let resource = one["resource"].as_str().unwrap_or_default();
+            let number = |measure: &str| one["used"][measure].as_u64().unwrap_or(0);
+            let counted = |measure: &str, word: &str| format!("{} {word}", number(measure));
+            let (name, said) = match resource.split_once('/') {
+                Some(("function", _)) => {
+                    let ran = match number("run_ms") {
+                        ms @ 0..1000 => format!("{ms} ms"),
+                        ms => span(ms / 1000),
+                    };
+                    let calls = [
+                        counted("calls", "calls"),
+                        counted("failed", "failed"),
+                        counted("throttled", "throttled"),
+                        format!("{ran} of run time"),
+                    ];
+                    (resource, calls.join(", "))
+                }
+                Some(("subscription", _)) => {
+                    let deliveries = [
+                        counted("delivered", "delivered"),
+                        counted("failed_attempts", "failed attempts"),
+                        counted("dead_lettered", "dead-lettered"),
+                    ];
+                    (resource, deliveries.join(", "))
+                }
+                _ => ("events received", number("received").to_string()),
+            };
+            println!("{name:<26}{said}");
+        }
+        Ok(true)
+    }
+
     /// Prints one thing in full.
     pub async fn show(&self, one: &Document) -> Result<(), String> {
         let now = self.ask(Method::GET, one).await?;

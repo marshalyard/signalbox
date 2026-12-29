@@ -5,7 +5,7 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 You tell signalbox what should exist, and it keeps the components matching that. `yard` is its command.
 
 > **Status: being built.** Functions and subscriptions work: `yard` pushes the code, what you declare here runs on
-> roundhouse, and pointsman sends it the events that match. `yard status` shows how the components are. Destinations outside, quotas and usage are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
+> roundhouse, and pointsman sends it the events that match. `yard status` shows how the components are, and `yard usage` what a tenant used. Destinations outside and quotas are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
 > covers the whole.
 
 ## Set it up
@@ -78,19 +78,35 @@ retry: { max_attempts: 10 }                   # also concurrency, timeout and de
 ```
 $ yard status
 component       health      for      version
-roundhouse      unknown     2 h      -         does not say how it is
+roundhouse      ready       2 h      0.13.0
 pointsman       unknown     3 min    -         is not connected
 stationmaster   ready       2 h      -
 goodshed        not ready   1 min    -         the disk is full
 ```
 
-- **roundhouse and pointsman say it themselves,** with what they report over their connection. Released versions do not
-  yet, so they show as `does not say how it is`. One that has been silent for 45 s is `unknown`, not down, as only the
+- **roundhouse and pointsman say it themselves,** with what they report over their connection, since roundhouse 0.13
+  and pointsman 0.9. An older one shows as `does not say how it is`. One that has been silent for 45 s is `unknown`, not down, as only the
   connection is known to be lost.
 - **stationmaster and goodshed are asked** for their `/readyz` every 15 s, at `stationmaster.url` and `goodshed` in the
   config. Their version is not shown.
 - `for` counts since signalbox saw the state change, and starts again when signalbox does.
 - It takes `signalbox:ReadComponent`, which is for operators. `yard status` fails unless every component is ready.
+
+## Usage
+
+```
+$ yard usage --tenant shop --since 30d
+function/resize           1204 calls, 3 failed, 0 throttled, 41 s of run time
+subscription/orders       1198 delivered, 5 failed attempts, 0 dead-lettered
+events received           1210
+```
+
+- **roundhouse and pointsman count** and send their totals with their reports. No released version does yet, so there
+  is nothing to show until they do.
+- **Counted once.** A total that is sent again adds nothing, also after a restart. What a component used in the last
+  15 s before a crash is lost, so this is not for billing.
+- Sums are kept for each day in UTC, for 90 days. `--since` is from `1d`, which is today, to `90d`; the default is `7d`.
+- It takes `signalbox:ReadUsage` on `signalbox:<tenant>:usage`, which `admin`, `developer` and `viewer` cover.
 
 ## Limits for now
 
@@ -102,7 +118,7 @@ Let only people whom you trust create functions:
 ## API
 
 As the [conventions](https://marshalyard.github.io/docs/architecture/api.html) say: `function` and `subscription` in a
-tenant, `changes` of a tenant, and `component` for operators, whose `status.health` holds `state`, `reason`, `version`
+tenant, `changes` and `usage?days=` of a tenant, and `component` for operators, whose `status.health` holds `state`, `reason`, `version`
 and `for_seconds`. `DELETE` answers `202`, and what is deleted is `draining`
 until its component has let go of it: roundhouse of a function, pointsman of a subscription.
 
