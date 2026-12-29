@@ -13,6 +13,7 @@ const USAGE: &str = "usage:
   yard get function|subscription [--tenant <tenant>]
   yard get function|subscription/<name> [--tenant <tenant>]
   yard delete function|subscription/<name> [--tenant <tenant>]
+  yard status
   yard --version | --help
 
 `code` in a file can name a file, as ./resize.wasm, or a tag, as resize:v1. It is pushed to goodshed, or
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ["apply", "-f", path] => apply(path),
+        ["status"] => ask(async |client| client.status().await),
         ["get", kind] if KINDS.contains(&kind) => {
             ask(async |client| client.list(kind, tenant).await.map(|()| true))
         }

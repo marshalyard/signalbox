@@ -182,6 +182,13 @@ async fn each_action_needs_its_own_permission() {
         ("GET", changes, "signalbox:ReadChanges", 200),
         ("GET", component, "signalbox:ReadComponent", 200),
         ("GET", "/v1/component", "signalbox:ReadComponent", 200),
+        // One that is only asked for its `/readyz`.
+        (
+            "GET",
+            "/v1/component/goodshed",
+            "signalbox:ReadComponent",
+            200,
+        ),
         ("DELETE", RESIZE, "roundhouse:DeleteFunction", 202),
     ];
     for (number, (method, path, action, status)) in all.into_iter().enumerate() {

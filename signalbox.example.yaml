@@ -8,6 +8,8 @@ storage:
 registry: goodshed:8070
 # Where pointsman reaches roundhouse, to deliver what a subscription matches.
 roundhouse: http://roundhouse:8090
+# Where goodshed is asked whether it is ready, as `yard status` shows. stationmaster is asked at its `url` below.
+goodshed: http://goodshed:8070
 stationmaster:
   url: http://localhost:8060
   public_key: "…"               # stationmaster writes it to its log when it starts

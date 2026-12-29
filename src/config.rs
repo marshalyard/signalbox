@@ -19,6 +19,8 @@ pub struct Config {
     pub registry: String,
     /// Where pointsman reaches roundhouse.
     pub roundhouse: String,
+    /// Where goodshed is asked how it is.
+    pub goodshed: String,
     pub stationmaster: Settings,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
@@ -35,6 +37,7 @@ struct File {
     storage: StorageFile,
     registry: Option<String>,
     roundhouse: Option<String>,
+    goodshed: Option<String>,
     stationmaster: Option<StationmasterFile>,
     #[serde(default)]
     tracing: TracingFile,
@@ -70,6 +73,9 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     let roundhouse = file.roundhouse;
     let roundhouse = roundhouse.unwrap_or_else(|| "http://roundhouse:8090".into());
     let roundhouse = check.url("roundhouse", &roundhouse);
+    let goodshed = file.goodshed;
+    let goodshed = goodshed.unwrap_or_else(|| "http://goodshed:8070".into());
+    let goodshed = check.url("goodshed", &goodshed);
     let is_there = file.stationmaster.is_some();
     let stationmaster = check.stationmaster(file.stationmaster);
     let tracing = check.tracing(file.tracing);
@@ -82,7 +88,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         // What is wrong with it was noted already.
         return check.finish(()).and(Err(Errors(Vec::new())));
     };
-    let Some(roundhouse) = roundhouse else {
+    let (Some(roundhouse), Some(goodshed)) = (roundhouse, goodshed) else {
         return check.finish(()).and(Err(Errors(Vec::new())));
     };
     check.finish(Config {
@@ -90,6 +96,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         storage,
         registry,
         roundhouse: roundhouse.to_string(),
+        goodshed: goodshed.to_string(),
         stationmaster,
         tracing,
     })

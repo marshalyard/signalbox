@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use http::StatusCode;
 use serde_json::{json, Value};
@@ -15,6 +16,7 @@ use telegraph::server::{answer, Reply};
 use telegraph::tenant::{check_name, DEFAULT};
 
 use crate::function::Function;
+use crate::health::{said, Watch};
 use crate::metrics::Counts;
 use crate::store::{Reported, Spec, Store, Thing};
 use crate::subscription::Subscription;
@@ -38,6 +40,9 @@ pub struct State {
     roundhouse: String,
     /// What each component should hold.
     feeds: BTreeMap<&'static str, Feed>,
+    watch: Watch,
+    /// Between two looks at how the components are.
+    every: Duration,
     /// Held while something changes, so that components are told in the order of the revisions.
     all: Mutex<All>,
 }
@@ -139,6 +144,8 @@ impl State {
             registry: registry.into(),
             roundhouse: roundhouse.trim_end_matches('/').into(),
             feeds,
+            watch: Watch::new(&[])?,
+            every: times.heartbeat,
             all: Mutex::new(All {
                 store,
                 things,
@@ -148,6 +155,12 @@ impl State {
         // What roundhouse has said before may let something go now.
         state.release(&mut state.all())?;
         Ok(state)
+    }
+
+    /// Also shows how these are, by asking their `/readyz`: each a component, and where it is.
+    pub fn asking(mut self, those: &[(&'static str, &str)]) -> Result<Self, String> {
+        self.watch = Watch::new(those)?;
+        Ok(self)
     }
 
     /// Where a function of this tenant is called.
@@ -394,32 +407,43 @@ impl State {
         Ok((json!(some), last.filter(|_| is_more)))
     }
 
-    fn of_component(&self, caller: &Name, action: &str, own: &str) -> Result<&Feed, Reply> {
+    fn may_do(&self, caller: &Name, action: &str, own: &str) -> Result<(), Reply> {
         let name = format!("signalbox::component/{own}");
         let name: Name = name.parse().map_err(|problem: String| wrong(problem))?;
-        self.allowed(caller, action, &name)?;
-        self.feeds.get(own).ok_or_else(missing)
+        self.allowed(caller, action, &name)
     }
 
     pub fn component(&self, caller: &Name, own: &str) -> Result<Value, Reply> {
-        let feed = self.of_component(caller, "signalbox:ReadComponent", own)?;
-        Ok(self.show_component(own, feed))
+        self.may_do(caller, "signalbox:ReadComponent", own)?;
+        if let Some((own, feed)) = self.feeds.get_key_value(own) {
+            return Ok(self.show_component(own, feed));
+        }
+        let asked = self.watch.asked().find(|asked| *asked == own);
+        Ok(self.show_asked(asked.ok_or_else(missing)?))
     }
 
     pub fn components(&self, caller: &Name) -> Result<Value, Reply> {
         let whole: Result<Name, String> = "signalbox::component".parse();
         self.allowed(caller, "signalbox:ReadComponent", &whole.map_err(failed)?)?;
-        let all = self.feeds.iter();
-        Ok(all
-            .map(|(own, feed)| self.show_component(own, feed))
-            .collect())
+        let connected = COMPONENTS.iter().filter_map(|own| {
+            let feed = self.feeds.get(own)?;
+            Some(self.show_component(own, feed))
+        });
+        let asked = self.watch.asked().map(|own| self.show_asked(own));
+        Ok(connected.chain(asked).collect())
     }
 
-    fn show_component(&self, own: &str, feed: &Feed) -> Value {
+    fn show_asked(&self, own: &str) -> Value {
+        json!({"name": format!("signalbox::component/{own}"),
+               "status": {"health": self.watch.last(own)}})
+    }
+
+    fn show_component(&self, own: &'static str, feed: &Feed) -> Value {
         let seen = feed.seen();
         let mut status = json!({"connected": seen.connected,
             // It changes nothing until an operator accepts that this is another database.
-            "waits_for_accept": seen.mismatch.is_some()});
+            "waits_for_accept": seen.mismatch.is_some(),
+            "health": self.watch.note(own, said(own, &seen))});
         if let Some(last) = self.all().reported.get(own) {
             status["revision"] = json!(last.revision);
             status["refused"] = json!(last.refused);
@@ -432,7 +456,8 @@ impl State {
     /// Lets a component take what is here, although it holds the state of another database, such as from
     /// before a backup was restored.
     pub fn accept(&self, caller: &Name, own: &str) -> Result<Value, Reply> {
-        let feed = self.of_component(caller, "signalbox:AcceptComponent", own)?;
+        self.may_do(caller, "signalbox:AcceptComponent", own)?;
+        let (own, feed) = self.feeds.get_key_value(own).ok_or_else(missing)?;
         if !feed.accept() {
             let problem = "the component does not wait for this";
             return Err(refuse(StatusCode::CONFLICT, problem));
@@ -499,6 +524,17 @@ impl State {
     /// Takes in what a component has reported, whenever it does. Never returns.
     pub async fn listen(self: Arc<Self>) {
         let mut all = tokio::task::JoinSet::new();
+        // Also between reports, as silence is told by none.
+        let state = self.clone();
+        all.spawn(async move {
+            loop {
+                for (own, feed) in &state.feeds {
+                    state.watch.note(own, said(own, &feed.seen()));
+                }
+                state.watch.ask().await;
+                tokio::time::sleep(state.every).await;
+            }
+        });
         for (own, feed) in &self.feeds {
             let (own, mut heard, state) = (*own, feed.heard(), self.clone());
             all.spawn(async move {
@@ -518,6 +554,8 @@ impl State {
     }
 
     fn heard(&self, own: &'static str) -> Result<(), String> {
+        let seen = self.feeds[own].seen();
+        self.watch.note(own, said(own, &seen));
         let mut all = self.all();
         let seen = self.feeds[own].seen();
         let Some(revision) = seen.revision else {

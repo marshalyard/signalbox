@@ -14,11 +14,13 @@ use http::{HeaderMap, Method, Request};
 use http_body_util::{BodyExt, Full};
 use serde_json::{json, Value};
 use telegraph::client::http;
-use telegraph::connection::{Apply, Follower, Id, Item, Progress};
+use telegraph::connection::{Apply, Follower, Health, Id, Item, Progress, Usage};
 use telegraph::guard::{component, Entry, Guard, Settings};
 use telegraph::identity::Identity;
+use telegraph::server::{operate, serve};
 use telegraph::testing::{signs, Stationmaster, TIMES};
 use telegraph::trace::Tracer;
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -35,6 +37,9 @@ pub struct Yard {
     pub station: Stationmaster,
     pub address: String,
     pub registry: String,
+    /// What is asked for its `/readyz`, as is stationmaster.
+    pub goodshed: String,
+    pub stationmaster: String,
     running: Option<Running>,
 }
 
@@ -42,6 +47,36 @@ struct Running {
     stop: oneshot::Sender<()>,
     server: JoinHandle<()>,
     follow: JoinHandle<()>,
+}
+
+/// Something that answers `/readyz` as the test says.
+pub struct Ready {
+    pub address: String,
+    says: Arc<Mutex<Result<(), String>>>,
+    run: JoinHandle<()>,
+}
+
+impl Ready {
+    pub async fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let says = Arc::new(Mutex::new(Ok(())));
+        let read = says.clone();
+        let run = tokio::spawn(serve(listener, 8, std::future::pending(), move |request| {
+            let now = read.lock().unwrap().clone();
+            async move { operate(&request, || now, String::new).unwrap() }
+        }));
+        Self { address, says, run }
+    }
+
+    pub fn says(&self, what: Result<(), &str>) {
+        *self.says.lock().unwrap() = what.map_err(String::from);
+    }
+
+    /// It no longer answers.
+    pub fn stop(&self) {
+        self.run.abort();
+    }
 }
 
 /// Tells a stationmaster of an account that may do this and nothing else.
@@ -82,6 +117,9 @@ impl Yard {
             station,
             address: String::new(),
             registry: "goodshed:8070".into(),
+            // Nothing is there.
+            goodshed: "http://127.0.0.1:1".into(),
+            stationmaster: "http://127.0.0.1:1".into(),
             running: None,
         };
         let actions = ["roundhouse:*", "pointsman:*", "signalbox:ReadChanges"];
@@ -125,6 +163,11 @@ impl Yard {
                 "http://roundhouse:8090",
                 TIMES,
             )
+            .unwrap()
+            .asking(&[
+                ("stationmaster", &self.stationmaster),
+                ("goodshed", &self.goodshed),
+            ])
             .unwrap(),
         );
         // The same address again, as components look for it there.
@@ -213,16 +256,28 @@ impl Yard {
 
     /// One that keeps its copy in this folder.
     pub async fn roundhouse_in(&self, folder: &str) -> Roundhouse {
-        self.component("roundhouse", "function", folder).await
+        self.component("roundhouse", "function", folder, None).await
+    }
+
+    /// One that also says how it is: what is in `health` at the time.
+    pub async fn roundhouse_saying(&self, health: Arc<Mutex<Health>>) -> Roundhouse {
+        self.component("roundhouse", "function", "roundhouse", Some(health))
+            .await
     }
 
     /// Stands for pointsman, which holds subscriptions.
     pub async fn pointsman(&self) -> Roundhouse {
-        self.component("pointsman", "subscription", "pointsman")
+        self.component("pointsman", "subscription", "pointsman", None)
             .await
     }
 
-    async fn component(&self, own: &str, kind: &'static str, folder: &str) -> Roundhouse {
+    async fn component(
+        &self,
+        own: &str,
+        kind: &'static str,
+        folder: &str,
+        health: Option<Arc<Mutex<Health>>>,
+    ) -> Roundhouse {
         let identity = format!("stationmaster::component/{own}");
         let identity = self.station.identity(&identity);
         let signalbox = self.signalbox();
@@ -241,7 +296,11 @@ impl Yard {
         let path = self.folder.path().join(folder);
         std::fs::create_dir_all(&path).unwrap();
         let copy = path.join("signalbox.json");
-        let follower = Follower::open(server, copy, fake.clone()).await.unwrap();
+        let mut follower = Follower::open(server, copy, fake.clone()).await.unwrap();
+        if let Some(health) = health {
+            let now = move || health.lock().unwrap().clone();
+            follower = follower.telling(now, Usage::default());
+        }
         Roundhouse {
             fake,
             run: tokio::spawn(follower.run()),

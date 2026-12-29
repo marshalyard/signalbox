@@ -76,13 +76,13 @@ async fn serve(config: Config) -> Result<(), String> {
     // stationmaster needs it to know signalbox, and components to know that something is from here.
     eprintln!("{} has the public key {}", me.name, me.key.public());
     tokio::spawn(follow);
-    let state = Arc::new(State::open(
-        store,
-        guard,
-        &config.registry,
-        &config.roundhouse,
-        times,
-    )?);
+    let asked = [
+        ("stationmaster", config.stationmaster.url.to_string()),
+        ("goodshed", config.goodshed),
+    ];
+    let asked: Vec<(&str, &str)> = asked.iter().map(|(own, at)| (*own, at.as_str())).collect();
+    let state = State::open(store, guard, &config.registry, &config.roundhouse, times)?;
+    let state = Arc::new(state.asking(&asked)?);
     let server = Server::bind(config.listen, state, tracer.clone())
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;

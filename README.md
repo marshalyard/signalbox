@@ -5,7 +5,7 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 You tell signalbox what should exist, and it keeps the components matching that. `yard` is its command.
 
 > **Status: being built.** Functions and subscriptions work: `yard` pushes the code, what you declare here runs on
-> roundhouse, and pointsman sends it the events that match. Destinations outside, quotas and usage are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
+> roundhouse, and pointsman sends it the events that match. `yard status` shows how the components are. Destinations outside, quotas and usage are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
 > covers the whole.
 
 ## Set it up
@@ -73,6 +73,25 @@ retry: { max_attempts: 10 }                   # also concurrency, timeout and de
 - **Making one takes two permissions:** `pointsman:PutSubscription` on it, and `roundhouse:CallFunction` on the
   function.
 
+## Health
+
+```
+$ yard status
+component       health      for      version
+roundhouse      unknown     2 h      -         does not say how it is
+pointsman       unknown     3 min    -         is not connected
+stationmaster   ready       2 h      -
+goodshed        not ready   1 min    -         the disk is full
+```
+
+- **roundhouse and pointsman say it themselves,** with what they report over their connection. Released versions do not
+  yet, so they show as `does not say how it is`. One that has been silent for 45 s is `unknown`, not down, as only the
+  connection is known to be lost.
+- **stationmaster and goodshed are asked** for their `/readyz` every 15 s, at `stationmaster.url` and `goodshed` in the
+  config. Their version is not shown.
+- `for` counts since signalbox saw the state change, and starts again when signalbox does.
+- It takes `signalbox:ReadComponent`, which is for operators. `yard status` fails unless every component is ready.
+
 ## Limits for now
 
 Let only people whom you trust create functions:
@@ -83,7 +102,8 @@ Let only people whom you trust create functions:
 ## API
 
 As the [conventions](https://marshalyard.github.io/docs/architecture/api.html) say: `function` and `subscription` in a
-tenant, `changes` of a tenant, and `component` for operators. `DELETE` answers `202`, and what is deleted is `draining`
+tenant, `changes` of a tenant, and `component` for operators, whose `status.health` holds `state`, `reason`, `version`
+and `for_seconds`. `DELETE` answers `202`, and what is deleted is `draining`
 until its component has let go of it: roundhouse of a function, pointsman of a subscription.
 
 | State | Meaning |

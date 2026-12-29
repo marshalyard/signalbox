@@ -6,7 +6,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::registry::{digest, Registry};
-use common::{may, Yard, DEV, DIGEST, RESIZE};
+use common::{may, Ready, Yard, DEV, DIGEST, OPS, RESIZE};
+use telegraph::connection::Health;
 use telegraph::testing::{Stationmaster, TIMES};
 
 /// Another signalbox as a program, which knows the same people.
@@ -67,13 +68,17 @@ async fn ask(yard: &Yard, address: &str, args: &[&str]) -> Output {
 
 /// With a goodshed to push to.
 async fn ask_with(yard: &Yard, address: &str, goodshed: &str, args: &[&str]) -> Output {
-    let key = yard.folder.path().join(DEV.replace([':', '/'], "-"));
+    ask_as(yard, DEV, address, goodshed, args).await
+}
+
+async fn ask_as(yard: &Yard, who: &str, address: &str, goodshed: &str, args: &[&str]) -> Output {
+    let key = yard.folder.path().join(who.replace([':', '/'], "-"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_yard"));
     command
         .args(args)
         .env("SIGNALBOX_URL", format!("http://{address}"))
         .env("GOODSHED_URL", goodshed)
-        .env("STATIONMASTER_ACCOUNT", DEV)
+        .env("STATIONMASTER_ACCOUNT", who)
         .env("STATIONMASTER_KEY", key)
         .stdin(Stdio::null());
     let output = tokio::task::spawn_blocking(move || command.output());
@@ -392,4 +397,56 @@ async fn yard_pushes_to_a_real_goodshed() {
         }
         assert!(start.elapsed() < Duration::from_secs(20), "it still may");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn yard_shows_how_every_component_is() {
+    let goodshed = Ready::new().await;
+    let stationmaster = Ready::new().await;
+    let mut yard = Yard::new().await;
+    yard.stop().await;
+    yard.goodshed = goodshed.address.clone();
+    yard.stationmaster = stationmaster.address.clone();
+    yard.start().await;
+    let health = |version: &str| Health {
+        ready: true,
+        reason: String::new(),
+        version: version.into(),
+    };
+    let says = std::sync::Arc::new(std::sync::Mutex::new(health("0.13.0")));
+    let _roundhouse = yard.roundhouse_saying(says).await;
+
+    let status = async |code| {
+        said(
+            &ask_as(&yard, OPS, &yard.address, "http://127.0.0.1:1", &["status"]).await,
+            code,
+        )
+    };
+    let start = Instant::now();
+    let shown = loop {
+        // pointsman is not there, so not all is well.
+        let shown = status(1).await;
+        if shown.matches(" ready ").count() == 3 {
+            break shown;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{shown}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let lines: Vec<Vec<&str>> = shown
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(lines[0], ["component", "health", "for", "version"]);
+    assert_eq!(lines[1][..2], ["roundhouse", "ready"]);
+    assert_eq!(lines[1].last(), Some(&"0.13.0"));
+    assert_eq!(lines[2][..2], ["pointsman", "unknown"]);
+    assert!(shown.contains("is not connected"), "{shown}");
+    assert_eq!(lines[3][..2], ["stationmaster", "ready"]);
+    assert_eq!(lines[4][..2], ["goodshed", "ready"]);
+
+    // Only operators see it.
+    let refused = ask(&yard, &yard.address, &["status"]).await;
+    let refused = said(&refused, 1);
+    assert!(refused.contains("403"), "{refused}");
+    assert!(!refused.contains("roundhouse "), "{refused}");
 }

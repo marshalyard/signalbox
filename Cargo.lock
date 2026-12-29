@@ -1754,7 +1754,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 [[package]]
 name = "telegraph"
 version = "0.0.0"
-source = "git+https://github.com/marshalyard/telegraph?tag=v0.13.0#ecebdf9800ec5a011a9a20ab35be4701ccedd19d"
+source = "git+https://github.com/marshalyard/telegraph?tag=v0.14.0#b2d8ee6196a9e93a07ff64493aee3aa55594e239"
 dependencies = [
  "bytes",
  "cedar-policy",

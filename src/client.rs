@@ -177,6 +177,31 @@ impl Client {
         Ok(true)
     }
 
+    /// Prints how each component is. Says whether all are ready.
+    pub async fn status(&self) -> Result<bool, String> {
+        let answer = self.signalbox.send(Method::GET, "/v1/component", "");
+        let Answer { status, text, .. } = answer.await?;
+        if !status.is_success() {
+            return Err(format!("{text} ({})", status.as_u16()));
+        }
+        let all = read(&text)?;
+        println!("{}", row(["component", "health", "for", "version", ""]));
+        let mut is_well = true;
+        for one in all.as_array().into_iter().flatten() {
+            let name = one["name"].as_str().unwrap_or_default();
+            let health = &one["status"]["health"];
+            // A signalbox from before it showed any.
+            let state = health["state"].as_str().unwrap_or("unknown");
+            let version = health["version"].as_str().unwrap_or("-");
+            let seconds = health["for_seconds"].as_u64().map_or("-".into(), span);
+            let reason = health["reason"].as_str().unwrap_or_default();
+            let name = name.rsplit('/').next().unwrap_or_default();
+            println!("{}", row([name, state, &seconds, version, reason]));
+            is_well &= state == "ready";
+        }
+        Ok(is_well)
+    }
+
     /// Prints one thing in full.
     pub async fn show(&self, one: &Document) -> Result<(), String> {
         let now = self.ask(Method::GET, one).await?;
@@ -205,6 +230,21 @@ impl Client {
             next = more;
         }
         Ok(())
+    }
+}
+
+fn row([name, health, span, version, reason]: [&str; 5]) -> String {
+    let row = format!("{name:<16}{health:<12}{span:<9}{version:<10}{reason}");
+    row.trim_end().into()
+}
+
+/// A length of time in its largest whole unit.
+fn span(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..86400 => format!("{} h", seconds / 3600),
+        _ => format!("{} d", seconds / 86400),
     }
 }
 
