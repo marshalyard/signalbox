@@ -1772,7 +1772,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 [[package]]
 name = "telegraph"
 version = "0.0.0"
-source = "git+https://github.com/marshalyard/telegraph?tag=v0.19.0#4a8e70d75ebeb09843dfb75371ada378702a3579"
+source = "git+https://github.com/marshalyard/telegraph?tag=v0.20.0#fed92c697716fba14df72e237b2c283f5857e112"
 dependencies = [
  "bytes",
  "cedar-policy",
@@ -1877,6 +1877,7 @@ version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",

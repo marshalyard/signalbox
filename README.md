@@ -120,6 +120,8 @@ $ yard logs function/resize --tenant shop --since 10m
 - Without a name it shows the lines of the whole tenant, each with what wrote it. Times are in UTC.
 - `--since`, `--until`, `--text`, `--level`, `--call`, `--trace`, `--event` and `--limit` narrow them. Without
   `--since` it is the last hour, and without `--limit` the newest 200.
+- `--follow` goes on with each line as it is written, until you stop it. A lost connection is made again, and it
+  goes on after the last line it has. It ends if you are refused.
 - It takes `logbook:SearchLines` on each function, which `admin` and `developer` cover. It says so if there are lines
   that you may not read.
 

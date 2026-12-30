@@ -14,7 +14,7 @@ const USAGE: &str = "usage:
   yard get function|subscription [--tenant <tenant>]
   yard get function|subscription/<name> [--tenant <tenant>]
   yard delete function|subscription/<name> [--tenant <tenant>]
-  yard logs [function/<name>] [--tenant <tenant>] [--since <time>] [--until <time>] [--text <text>]
+  yard logs [function/<name>] [--tenant <tenant>] [--follow] [--since <time>] [--until <time>] [--text <text>]
             [--level <level>] [--call <id>] [--trace <id>] [--event <id>] [--limit <number>]
   yard status
   yard usage [--tenant <tenant>] [--since <days>d]
@@ -35,6 +35,9 @@ const ASKED: [&str; 8] = [
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // The one option that takes no value.
+    let follow = args.contains(&"--follow");
+    let args: Vec<&str> = args.into_iter().filter(|arg| *arg != "--follow").collect();
     let (mut args, mut tenant, mut asked) = (&args[..], None, Vec::new());
     loop {
         match *args {
@@ -71,7 +74,7 @@ fn main() -> ExitCode {
         ["usage"] => asked.len() == usize::from(since.is_some()),
         _ => asked.is_empty(),
     };
-    if !takes_these {
+    if !takes_these || (follow && args.first() != Some(&"logs")) {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
@@ -87,11 +90,11 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ["apply", "-f", path] => apply(path),
-        ["logs"] => ask(async |client| client.logs(tenant, &asked).await),
+        ["logs"] => logs(tenant, &asked, follow),
         // Only what a component calls `kind/name`, as other words are a mistake.
         ["logs", thing] if thing.contains('/') => {
             asked.insert(0, ("about", thing));
-            ask(async |client| client.logs(tenant, &asked).await)
+            logs(tenant, &asked, follow)
         }
         ["status"] => ask(async |client| client.status().await),
         ["get", kind] if KINDS.contains(&kind) => {
@@ -119,6 +122,16 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn logs(tenant: &str, asked: &[(&str, &str)], follow: bool) -> Result<bool, String> {
+    ask(async |client| {
+        if follow {
+            client.follow(tenant, asked).await
+        } else {
+            client.logs(tenant, asked).await
+        }
+    })
 }
 
 /// Reads `30d`.

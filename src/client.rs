@@ -261,20 +261,16 @@ impl Client {
         if !status.is_success() {
             return Err(format!("{} ({})", answer.text, status.as_u16()));
         }
-        // Without the name of each, only the lines of one thing can be told apart.
-        let one = asked
-            .iter()
-            .any(|(name, value)| *name == "about" && !value.ends_with('*'));
         let lines = answer.text.lines().map(read);
         let lines = lines.collect::<Result<Vec<_>, _>>()?;
-        print!("{}", logs::shown(&lines, !one));
-        if answer.headers.contains_key("logbook-left-out") {
-            eprintln!("note: there are lines that you may not read");
-        }
-        if answer.headers.contains_key("logbook-incomplete") {
-            eprintln!("note: some lines could not be read and are missing");
-        }
+        print!("{}", logs::shown(&lines, logs::named(asked)));
+        logs::notes(&answer.headers);
         Ok(true)
+    }
+
+    /// Like [`logs`](Self::logs), and goes on with the lines that come.
+    pub async fn follow(&self, tenant: &str, asked: &[(&str, &str)]) -> Result<bool, String> {
+        logs::follow(&self.logbook, tenant, asked).await
     }
 
     /// Prints one thing in full.
