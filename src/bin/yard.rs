@@ -16,6 +16,7 @@ const USAGE: &str = "usage:
   yard delete function|subscription/<name> [--tenant <tenant>]
   yard logs [function/<name>] [--tenant <tenant>] [--follow] [--since <time>] [--until <time>] [--text <text>]
             [--level <level>] [--call <id>] [--trace <id>] [--event <id>] [--limit <number>]
+  yard logs delete function/<name> --since <time> --until <time> [--tenant <tenant>]
   yard status
   yard usage [--tenant <tenant>] [--since <days>d]
   yard --version | --help
@@ -25,7 +26,8 @@ looked up there, before the function is declared.
 
 SIGNALBOX_URL is where signalbox is, GOODSHED_URL where goodshed is, STATIONMASTER_ACCOUNT who you are, and
 STATIONMASTER_KEY the file with your key. `yard logs` asks logbook, at LOGBOOK_URL. A <time> is such as 10m,
-or 2026-12-30T15:04:05Z; without --since it is the last hour.";
+or 2026-12-30T15:04:05Z; without --since it is the last hour. `yard logs delete` takes both, and nothing brings
+the lines back; `--until 0s` is now.";
 
 /// The options of `yard logs`, which are logbook's parameters.
 const ASKED: [&str; 8] = [
@@ -70,6 +72,13 @@ fn main() -> ExitCode {
     let since = asked.iter().find(|(name, _)| *name == "since");
     let since = since.map(|(_, value)| *value);
     let takes_these = match args {
+        // Both times, so that nothing goes that was not meant.
+        ["logs", "delete", ..] => {
+            !follow
+                && asked.len() == 2
+                && since.is_some()
+                && asked.iter().any(|(name, _)| *name == "until")
+        }
         ["logs", ..] => true,
         ["usage"] => asked.len() == usize::from(since.is_some()),
         _ => asked.is_empty(),
@@ -91,6 +100,10 @@ fn main() -> ExitCode {
         }
         ["apply", "-f", path] => apply(path),
         ["logs"] => logs(tenant, &asked, follow),
+        ["logs", "delete", thing] if thing.contains('/') => {
+            asked.insert(0, ("about", thing));
+            ask(async |client| client.delete_logs(tenant, &asked).await)
+        }
         // Only what a component calls `kind/name`, as other words are a mistake.
         ["logs", thing] if thing.contains('/') => {
             asked.insert(0, ("about", thing));

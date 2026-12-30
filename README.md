@@ -125,6 +125,14 @@ $ yard logs function/resize --tenant shop --since 10m
 - It takes `logbook:SearchLines` on each function, which `admin` and `developer` cover. It says so if there are lines
   that you may not read.
 
+```sh
+yard logs delete function/resize --tenant shop --since 10m --until 0s
+```
+
+**Deleting** removes the lines of one function between two times, such as ones with a password in them. Both times have
+to be said, `--until 0s` is now, and nothing brings the lines back. It takes `logbook:DeleteLines`, which operators and
+admins have. Change the password too, as someone may have read it.
+
 ## Limits for now
 
 Let only people whom you trust create functions:

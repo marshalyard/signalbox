@@ -13,7 +13,16 @@ use telegraph::client::Api;
 
 /// The address of the lines of a tenant that `asked` picks.
 pub fn path(tenant: &str, asked: &[(&str, &str)]) -> String {
-    let mut path = format!("/v1/tenants/{}/lines", encoded(tenant));
+    with(format!("/v1/tenants/{}/lines", encoded(tenant)), asked)
+}
+
+/// The address where the lines that `asked` picks are deleted.
+pub fn deletion_path(tenant: &str, asked: &[(&str, &str)]) -> String {
+    let path = format!("/v1/tenants/{}/lines/delete", encoded(tenant));
+    with(path, asked)
+}
+
+fn with(mut path: String, asked: &[(&str, &str)]) -> String {
     for (at, (name, value)) in asked.iter().enumerate() {
         let start = if at == 0 { '?' } else { '&' };
         let _ = write!(path, "{start}{name}={}", encoded(value));

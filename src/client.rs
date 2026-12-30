@@ -268,6 +268,22 @@ impl Client {
         Ok(true)
     }
 
+    /// Removes the lines of a tenant that `asked` picks, and says how many there were.
+    pub async fn delete_logs(&self, tenant: &str, asked: &[(&str, &str)]) -> Result<bool, String> {
+        let path = logs::deletion_path(tenant, asked);
+        let answer = self.logbook.send(Method::POST, &path, "").await?;
+        let status = answer.status;
+        if !status.is_success() {
+            return Err(format!("{} ({})", answer.text, status.as_u16()));
+        }
+        match read(&answer.text)?["deleted"].as_u64() {
+            Some(1) => println!("deleted 1 line"),
+            Some(count) => println!("deleted {count} lines"),
+            None => return Err("logbook does not say how many lines it deleted".into()),
+        }
+        Ok(true)
+    }
+
     /// Like [`logs`](Self::logs), and goes on with the lines that come.
     pub async fn follow(&self, tenant: &str, asked: &[(&str, &str)]) -> Result<bool, String> {
         logs::follow(&self.logbook, tenant, asked).await

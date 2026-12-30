@@ -54,7 +54,12 @@ async fn yard_answered(
     tokio::spawn(serve(listener, 4, std::future::pending(), move |request| {
         let signed = request.headers().contains_key(HEADER);
         let mut seen = seen.lock().unwrap();
-        seen.push((request.uri().to_string(), signed));
+        // Reading is what the addresses alone stand for.
+        let asked = match *request.method() {
+            http::Method::GET => request.uri().to_string(),
+            ref other => format!("{other} {}", request.uri()),
+        };
+        seen.push((asked, signed));
         let (status, body) = answers[seen.len().min(answers.len()) - 1];
         drop(seen);
         let status = StatusCode::from_u16(status).unwrap();
@@ -235,4 +240,54 @@ async fn a_line_is_shown_as_it_comes() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(line.unwrap(), "15:04:05.000        now\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lines_are_deleted_between_two_times() {
+    let args = [
+        "logs",
+        "delete",
+        "function/resize",
+        "--tenant",
+        "shop",
+        "--since",
+        "10m",
+        "--until",
+        "0s",
+    ];
+    let ran = yard(&args, 200, r#"{"deleted":2}"#, &[]).await;
+    assert_eq!(ran.output.status.code(), Some(0), "{}", ran.err());
+    assert_eq!(ran.out(), "deleted 2 lines\n");
+    let asked = "POST /v1/tenants/shop/lines/delete?about=function%2Fresize&since=10m&until=0s";
+    assert_eq!(ran.asked, [(asked.to_string(), true)]);
+
+    let one = yard(&args, 200, r#"{"deleted":1}"#, &[]).await;
+    assert_eq!(one.out(), "deleted 1 line\n");
+    let refused = yard(&args, 403, "you may not delete these lines", &[]).await;
+    assert_eq!(refused.output.status.code(), Some(1));
+    assert!(
+        refused.err().contains("you may not delete"),
+        "{}",
+        refused.err()
+    );
+    assert_eq!(refused.out(), "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_deleted_unless_it_is_said_in_full() {
+    let times = ["--since", "10m", "--until", "0s"];
+    let one = "function/resize";
+    for args in [
+        vec!["logs", "delete", one],
+        vec!["logs", "delete", one, "--since", "10m"],
+        vec!["logs", "delete", one, "--until", "0s"],
+        [&["logs", "delete"][..], &times].concat(),
+        [&["logs", "delete", "resize"][..], &times].concat(),
+        [&["logs", "delete", one, "--text", "password"][..], &times].concat(),
+        [&["logs", "delete", one, "--follow"][..], &times].concat(),
+    ] {
+        let ran = yard(&args, 200, r#"{"deleted":2}"#, &[]).await;
+        assert_eq!(ran.output.status.code(), Some(2), "{args:?}");
+        assert!(ran.asked.is_empty(), "{args:?}: {:?}", ran.asked);
+    }
 }
