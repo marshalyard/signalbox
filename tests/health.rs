@@ -126,3 +126,48 @@ fn goodshed_is_asked_where_the_file_says() {
     let wrong = file("goodshed: nowhere").unwrap_err().to_string();
     assert!(wrong.contains("goodshed"), "{wrong}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logbook_is_asked_if_the_file_says_where_it_is() {
+    let logbook = Ready::new().await;
+    let mut yard = Yard::new().await;
+    let names = |all: serde_json::Value| -> Vec<String> {
+        let all = all.as_array().unwrap().iter();
+        all.map(|one| {
+            one["name"]
+                .as_str()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .into()
+        })
+        .collect()
+    };
+    // An installation without one is not missing anything.
+    let without = names(yard.send(OPS, "GET", "/v1/component", "").await.json());
+    assert!(!without.contains(&"logbook".into()), "{without:?}");
+
+    yard.stop().await;
+    yard.logbook = Some(logbook.address.clone());
+    yard.start().await;
+    until(&yard, "logbook", "ready", "").await;
+    logbook.says(Err("the disk is full"));
+    until(&yard, "logbook", "not ready", "the disk is full").await;
+    let with = names(yard.send(OPS, "GET", "/v1/component", "").await.json());
+    assert_eq!(with.last().map(String::as_str), Some("logbook"), "{with:?}");
+}
+
+#[test]
+fn logbook_is_nowhere_unless_the_file_says() {
+    let key = "a".repeat(64);
+    let file = |more: &str| {
+        let text = format!("stationmaster: {{ url: 'http://s:1', public_key: '{key}' }}\n{more}");
+        signalbox::config::load(&text, &|_| None)
+    };
+    assert_eq!(file("").unwrap().logbook, None);
+    let said = file("logbook: http://logbook:8030").unwrap().logbook;
+    assert_eq!(said.as_deref(), Some("http://logbook:8030/"));
+    let wrong = file("logbook: nowhere").unwrap_err().to_string();
+    assert!(wrong.contains("logbook"), "{wrong}");
+}

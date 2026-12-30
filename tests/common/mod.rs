@@ -40,6 +40,8 @@ pub struct Yard {
     pub registry: String,
     /// What is asked for its `/readyz`, as is stationmaster.
     pub goodshed: String,
+    /// Asked only if it is somewhere.
+    pub logbook: Option<String>,
     pub stationmaster: String,
     running: Option<Running>,
 }
@@ -128,6 +130,7 @@ impl Yard {
             registry: "goodshed:8070".into(),
             // Nothing is there.
             goodshed: "http://127.0.0.1:1".into(),
+            logbook: None,
             stationmaster: "http://127.0.0.1:1".into(),
             running: None,
         };
@@ -162,6 +165,11 @@ impl Yard {
             max_age: None,
         };
         let store = store(&self.storage()).unwrap();
+        let mut asked = vec![
+            ("stationmaster", self.stationmaster.as_str()),
+            ("goodshed", self.goodshed.as_str()),
+        ];
+        asked.extend(self.logbook.as_deref().map(|at| ("logbook", at)));
         let deletions = Deletions::default();
         let storage = self.storage();
         let opened =
@@ -177,10 +185,7 @@ impl Yard {
             )
             .unwrap()
             .removing(deletions)
-            .asking(&[
-                ("stationmaster", &self.stationmaster),
-                ("goodshed", &self.goodshed),
-            ])
+            .asking(&asked)
             .unwrap(),
         );
         // The same address again, as components look for it there.

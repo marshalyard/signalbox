@@ -21,6 +21,8 @@ pub struct Config {
     pub roundhouse: String,
     /// Where goodshed is asked how it is.
     pub goodshed: String,
+    /// Where logbook is asked how it is, if there is one.
+    pub logbook: Option<String>,
     pub stationmaster: Settings,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
@@ -38,6 +40,7 @@ struct File {
     registry: Option<String>,
     roundhouse: Option<String>,
     goodshed: Option<String>,
+    logbook: Option<String>,
     stationmaster: Option<StationmasterFile>,
     #[serde(default)]
     tracing: TracingFile,
@@ -76,6 +79,8 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     let goodshed = file.goodshed;
     let goodshed = goodshed.unwrap_or_else(|| "http://goodshed:8070".into());
     let goodshed = check.url("goodshed", &goodshed);
+    // No default: one that is not there would never be ready.
+    let logbook = file.logbook.and_then(|url| check.url("logbook", &url));
     let is_there = file.stationmaster.is_some();
     let stationmaster = check.stationmaster(file.stationmaster);
     let tracing = check.tracing(file.tracing);
@@ -97,6 +102,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         registry,
         roundhouse: roundhouse.to_string(),
         goodshed: goodshed.to_string(),
+        logbook: logbook.map(|url| url.to_string()),
         stationmaster,
         tracing,
     })

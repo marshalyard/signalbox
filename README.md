@@ -87,8 +87,8 @@ goodshed        not ready   1 min    -         the disk is full
 - **roundhouse and pointsman say it themselves,** with what they report over their connection, since roundhouse 0.13
   and pointsman 0.9. An older one shows as `does not say how it is`. One that has been silent for 45 s is `unknown`, not down, as only the
   connection is known to be lost.
-- **stationmaster and goodshed are asked** for their `/readyz` every 15 s, at `stationmaster.url` and `goodshed` in the
-  config. Their version is not shown.
+- **stationmaster, goodshed and logbook are asked** for their `/readyz` every 15 s, at `stationmaster.url`, `goodshed`
+  and `logbook` in the config. logbook is listed only if the config says where it is. Their version is not shown.
 - `for` counts since signalbox saw the state change, and starts again when signalbox does.
 - It takes `signalbox:ReadComponent`, which is for operators. `yard status` fails unless every component is ready.
 
