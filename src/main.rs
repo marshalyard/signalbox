@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use telegraph::connection::Times;
+use telegraph::deletion::Deletions;
 use telegraph::guard::Guard;
 use telegraph::process;
 use telegraph::trace::Tracer;
@@ -70,7 +71,9 @@ async fn serve(config: Config) -> Result<(), String> {
     // First, as it makes sure that no other signalbox runs here.
     let store = store(&config.storage)?;
     let times = Times::default();
-    let opened = Guard::open("signalbox", &config.stationmaster, &config.storage, times).await;
+    let deletions = Deletions::default();
+    let (settings, storage) = (&config.stationmaster, &config.storage);
+    let opened = Guard::open_removing("signalbox", settings, storage, times, &deletions).await;
     let (guard, follow) = opened.map_err(|error| error.to_string())?;
     let me = guard.identity();
     // stationmaster needs it to know signalbox, and components to know that something is from here.
@@ -82,7 +85,7 @@ async fn serve(config: Config) -> Result<(), String> {
     ];
     let asked: Vec<(&str, &str)> = asked.iter().map(|(own, at)| (*own, at.as_str())).collect();
     let state = State::open(store, guard, &config.registry, &config.roundhouse, times)?;
-    let state = Arc::new(state.asking(&asked)?);
+    let state = Arc::new(state.asking(&asked)?.removing(deletions));
     let server = Server::bind(config.listen, state, tracer.clone())
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;

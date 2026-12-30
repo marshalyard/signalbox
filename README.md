@@ -101,8 +101,7 @@ subscription/orders       1198 delivered, 5 failed attempts, 0 dead-lettered
 events received           1210
 ```
 
-- **roundhouse and pointsman count** and send their totals with their reports. No released version does yet, so there
-  is nothing to show until they do.
+- **roundhouse and pointsman count** and send their totals with their reports.
 - **Counted once.** A total that is sent again adds nothing, also after a restart. What a component used in the last
   15 s before a crash is lost, so this is not for billing.
 - Sums are kept for each day in UTC, for 90 days. `--since` is from `1d`, which is today, to `90d`; the default is `7d`.
@@ -113,7 +112,11 @@ events received           1210
 Let only people whom you trust create functions:
 
 - **`allow_http` can name any address,** also one inside your own network.
-- **The functions of a deleted tenant stay.** A new tenant with the same name gets them.
+
+## A deleted tenant
+
+When stationmaster says that a tenant was deleted, signalbox removes its subscriptions, then its functions, and then
+what was counted of it. It refuses to create anything in that tenant from then on. The record of who changed what stays.
 
 ## API
 

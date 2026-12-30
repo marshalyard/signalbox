@@ -169,6 +169,16 @@ impl Store {
         gone.map(|_| ()).map_err(text)
     }
 
+    /// Drops what was counted of a tenant. The record of changes stays.
+    pub fn forget_tenant(&mut self, tenant: &str) -> Result<(), String> {
+        let change = self.0.transaction().map_err(text)?;
+        for table in ["usage", "runs"] {
+            let gone = format!("DELETE FROM {table} WHERE tenant = ?1");
+            change.execute(&gone, [tenant]).map_err(text)?;
+        }
+        change.commit().map_err(text)
+    }
+
     /// The changes in a tenant after a revision, oldest first.
     pub fn changes(&self, tenant: &str, after: u64, most: usize) -> Result<Vec<Change>, String> {
         store::changes(&self.0, tenant, after, most).map_err(text)

@@ -10,6 +10,7 @@ use http::StatusCode;
 use serde_json::{json, Value};
 use telegraph::access::Ask;
 use telegraph::connection::{Claim, Feed, Id, Item, Refusal, Times};
+use telegraph::deletion::Deletions;
 use telegraph::guard::{component, item_id, Guard};
 use telegraph::identity::Name;
 use telegraph::server::{answer, Reply};
@@ -42,6 +43,8 @@ pub struct State {
     /// What each component should hold.
     feeds: BTreeMap<&'static str, Feed>,
     watch: Watch,
+    /// The tenants that stationmaster says were deleted.
+    deletions: Deletions,
     /// Between two looks at how the components are.
     every: Duration,
     /// Held while something changes, so that components are told in the order of the revisions.
@@ -146,6 +149,7 @@ impl State {
             roundhouse: roundhouse.trim_end_matches('/').into(),
             feeds,
             watch: Watch::new(&[])?,
+            deletions: Deletions::default(),
             every: times.heartbeat,
             all: Mutex::new(All {
                 store,
@@ -162,6 +166,33 @@ impl State {
     pub fn asking(mut self, those: &[(&'static str, &str)]) -> Result<Self, String> {
         self.watch = Watch::new(those)?;
         Ok(self)
+    }
+
+    /// Removes what a tenant had, when stationmaster says through these that it was deleted.
+    pub fn removing(mut self, deletions: Deletions) -> Self {
+        self.deletions = deletions;
+        self
+    }
+
+    /// Removes what is left of a deleted tenant, and says whether that is nothing. Its functions are
+    /// deleted once no subscription is left, so that no event is sent to one that has gone.
+    fn remove_tenant(&self, tenant: &str) -> Result<bool, String> {
+        let who = "the deletion of the tenant";
+        let mut all = self.all();
+        for kind in [SUBSCRIPTION, FUNCTION] {
+            let its = |name: &Name| name.tenant() == tenant && name.kind() == kind;
+            let there = all.things.iter();
+            let there = there.filter(|(name, thing)| its(name) && !thing.draining);
+            let names: Vec<Name> = there.map(|(name, _)| name.clone()).collect();
+            for name in names {
+                self.drop_thing(&mut all, who, &name)?;
+            }
+            if all.things.keys().any(its) {
+                return Ok(false);
+            }
+        }
+        all.store.forget_tenant(tenant)?;
+        Ok(true)
     }
 
     /// Where a function of this tenant is called.
@@ -265,6 +296,10 @@ impl State {
             _ => Spec::Function(Function::read(fields).map_err(wrong)?),
         };
         let mut all = self.all();
+        if self.deletions.is_deleted(tenant) {
+            let problem = format!("tenant `{tenant}` was deleted");
+            return Err(refuse(StatusCode::CONFLICT, problem));
+        }
         let before = all.things.get(&name);
         let there = before.filter(|thing| !thing.draining);
         check(there.map(|thing| thing.revision))?;
@@ -327,24 +362,30 @@ impl State {
             }
         }
         if !thing.draining {
-            let saved = all.store.save(caller.as_str(), &name, Some(&thing), None);
-            let gone = saved.map_err(failed)?;
-            let is_held = !gone.item.is_null();
-            if is_held {
-                self.feeds[name.component()]
-                    .remove(&item_id(&name), gone.revision)
-                    .map_err(failed)?;
-            }
-            all.things.insert(name.clone(), gone);
-            let shown = self.show(&all, &name).ok_or_else(missing)?;
-            // Its component never heard of it, so there is nothing to wait for.
-            if !is_held {
-                all.store.forget(&name).map_err(failed)?;
-                all.things.remove(&name);
-            }
-            return Ok(shown);
+            let gone = self.drop_thing(&mut all, caller.as_str(), &name);
+            return gone.map_err(failed)?.ok_or_else(missing);
         }
         self.show(&all, &name).ok_or_else(missing)
+    }
+
+    /// Deletes a thing that is there, and shows it as it was then.
+    fn drop_thing(&self, all: &mut All, who: &str, name: &Name) -> Result<Option<Value>, String> {
+        let Some(thing) = all.things.get(name).cloned() else {
+            return Ok(None);
+        };
+        let gone = all.store.save(who, name, Some(&thing), None)?;
+        let is_held = !gone.item.is_null();
+        if is_held {
+            self.feeds[name.component()].remove(&item_id(name), gone.revision)?;
+        }
+        all.things.insert(name.clone(), gone);
+        let shown = self.show(all, name);
+        // Its component never heard of it, so there is nothing to wait for.
+        if !is_held {
+            all.store.forget(name)?;
+            all.things.remove(name);
+        }
+        Ok(shown)
     }
 
     /// A subscription that names this function, or still delivers to it.
@@ -566,16 +607,47 @@ impl State {
                 }
             });
         }
+        let state = self.clone();
+        all.spawn(async move {
+            loop {
+                let removing = state.clone();
+                let work = tokio::task::spawn_blocking(move || removing.remove_deleted());
+                if let Err(problem) = work.await {
+                    eprintln!("error: {problem}");
+                }
+                // Also without being asked, as what drains takes a while.
+                tokio::select! {
+                    () = state.deletions.asked() => {}
+                    () = tokio::time::sleep(state.every) => {}
+                }
+            }
+        });
         while all.join_next().await.is_some() {}
+    }
+
+    fn remove_deleted(&self) {
+        for tenant in self.deletions.wanted() {
+            match self.remove_tenant(&tenant) {
+                Ok(true) => self.deletions.done(&tenant),
+                Ok(false) => {}
+                Err(problem) => {
+                    eprintln!("error: cannot remove tenant {tenant}: {problem}");
+                    self.deletions.failed(&tenant, &problem);
+                }
+            }
+        }
     }
 
     fn heard(&self, own: &'static str) -> Result<(), String> {
         let seen = self.feeds[own].seen();
         self.watch.note(own, said(own, &seen));
-        let used = accepted(own, self.feeds[own].take_used());
+        let mut used = accepted(own, self.feeds[own].take_used());
         if !used.is_empty() {
+            let mut all = self.all();
+            // With the lock held, or it could be counted after it was removed.
+            used.retain(|used| !self.deletions.is_deleted(&used.total.tenant));
             // What cannot be written now is in the next total.
-            self.all().store.count(own, &used, "now")?;
+            all.store.count(own, &used, "now")?;
         }
         let mut all = self.all();
         let seen = self.feeds[own].seen();

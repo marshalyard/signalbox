@@ -15,6 +15,7 @@ use http_body_util::{BodyExt, Full};
 use serde_json::{json, Value};
 use telegraph::client::http;
 use telegraph::connection::{Apply, Follower, Health, Id, Item, Progress, Usage};
+use telegraph::deletion::Deletions;
 use telegraph::guard::{component, Entry, Guard, Settings};
 use telegraph::identity::Identity;
 use telegraph::server::{operate, serve};
@@ -161,7 +162,10 @@ impl Yard {
             max_age: None,
         };
         let store = store(&self.storage()).unwrap();
-        let opened = Guard::open("signalbox", &settings, &self.storage(), TIMES).await;
+        let deletions = Deletions::default();
+        let storage = self.storage();
+        let opened =
+            Guard::open_removing("signalbox", &settings, &storage, TIMES, &deletions).await;
         let (guard, follow) = opened.unwrap();
         let state = Arc::new(
             State::open(
@@ -172,6 +176,7 @@ impl Yard {
                 TIMES,
             )
             .unwrap()
+            .removing(deletions)
             .asking(&[
                 ("stationmaster", &self.stationmaster),
                 ("goodshed", &self.goodshed),
