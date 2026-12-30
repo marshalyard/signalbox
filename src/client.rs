@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use telegraph::client::{account, Answer, Api};
 use telegraph::tenant::check_name;
 
+use crate::logs;
 use crate::push::Goodshed;
 
 /// How long to wait until components have done what they are told.
@@ -53,9 +54,10 @@ fn document(mut fields: Map<String, Value>) -> Result<Document, String> {
     })
 }
 
-/// A signalbox and a goodshed, and who asks them.
+/// A signalbox, a goodshed and a logbook, and who asks them.
 pub struct Client {
     signalbox: Api,
+    logbook: Api,
     goodshed: Goodshed,
 }
 
@@ -64,10 +66,12 @@ impl Client {
     pub fn new(env: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
         let url = env("SIGNALBOX_URL").unwrap_or_else(|| "http://localhost:8050".into());
         let goodshed = env("GOODSHED_URL").unwrap_or_else(|| "http://localhost:8070".into());
+        let logbook = env("LOGBOOK_URL").unwrap_or_else(|| "http://localhost:8030".into());
         let caller = account(env)?;
         Ok(Self {
             goodshed: Goodshed::new(&goodshed, caller.clone())?,
-            signalbox: Api::new(&url, "signalbox", caller)?,
+            signalbox: Api::new(&url, "signalbox", caller.clone())?,
+            logbook: Api::new(&logbook, "logbook", caller)?,
         })
     }
 
@@ -249,6 +253,30 @@ impl Client {
         Ok(true)
     }
 
+    /// Prints the lines of a tenant that `asked` picks, as parameters of logbook's address.
+    pub async fn logs(&self, tenant: &str, asked: &[(&str, &str)]) -> Result<bool, String> {
+        let path = logs::path(tenant, asked);
+        let answer = self.logbook.send(Method::GET, &path, "").await?;
+        let status = answer.status;
+        if !status.is_success() {
+            return Err(format!("{} ({})", answer.text, status.as_u16()));
+        }
+        // Without the name of each, only the lines of one thing can be told apart.
+        let one = asked
+            .iter()
+            .any(|(name, value)| *name == "about" && !value.ends_with('*'));
+        let lines = answer.text.lines().map(read);
+        let lines = lines.collect::<Result<Vec<_>, _>>()?;
+        print!("{}", logs::shown(&lines, !one));
+        if answer.headers.contains_key("logbook-left-out") {
+            eprintln!("note: there are lines that you may not read");
+        }
+        if answer.headers.contains_key("logbook-incomplete") {
+            eprintln!("note: some lines could not be read and are missing");
+        }
+        Ok(true)
+    }
+
     /// Prints one thing in full.
     pub async fn show(&self, one: &Document) -> Result<(), String> {
         let now = self.ask(Method::GET, one).await?;
@@ -265,6 +293,7 @@ impl Client {
                 status,
                 text,
                 next: more,
+                ..
             } = self.signalbox.send(Method::GET, &path, "").await?;
             if !status.is_success() {
                 return Err(format!("{text} ({})", status.as_u16()));

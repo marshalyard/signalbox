@@ -5,7 +5,7 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 You tell signalbox what should exist, and it keeps the components matching that. `yard` is its command.
 
 > **Status: being built.** Functions and subscriptions work: `yard` pushes the code, what you declare here runs on
-> roundhouse, and pointsman sends it the events that match. `yard status` shows how the components are, and `yard usage` what a tenant used. Destinations outside and quotas are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
+> roundhouse, and pointsman sends it the events that match. `yard status` shows how the components are, `yard usage` what a tenant used, and `yard logs` what its functions printed. Destinations outside and quotas are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
 > covers the whole.
 
 ## Set it up
@@ -106,6 +106,22 @@ events received           1210
   15 s before a crash is lost, so this is not for billing.
 - Sums are kept for each day in UTC, for 90 days. `--since` is from `1d`, which is today, to `90d`; the default is `7d`.
 - It takes `signalbox:ReadUsage` on `signalbox:<tenant>:usage`, which `admin`, `developer` and `viewer` cover.
+
+## Logs
+
+```
+$ yard logs function/resize --tenant shop --since 10m
+15:04:05.123  9f2c  resized 3 images
+15:04:07.801  a01b  error: stopped after 30 s
+```
+
+- **yard asks [logbook](https://github.com/marshalyard/logbook) itself,** at `LOGBOOK_URL`, not through signalbox, so
+  logs can be read while signalbox is down.
+- Without a name it shows the lines of the whole tenant, each with what wrote it. Times are in UTC.
+- `--since`, `--until`, `--text`, `--level`, `--call`, `--trace`, `--event` and `--limit` narrow them. Without
+  `--since` it is the last hour, and without `--limit` the newest 200.
+- It takes `logbook:SearchLines` on each function, which `admin` and `developer` cover. It says so if there are lines
+  that you may not read.
 
 ## Limits for now
 

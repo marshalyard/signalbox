@@ -14,6 +14,8 @@ const USAGE: &str = "usage:
   yard get function|subscription [--tenant <tenant>]
   yard get function|subscription/<name> [--tenant <tenant>]
   yard delete function|subscription/<name> [--tenant <tenant>]
+  yard logs [function/<name>] [--tenant <tenant>] [--since <time>] [--until <time>] [--text <text>]
+            [--level <level>] [--call <id>] [--trace <id>] [--event <id>] [--limit <number>]
   yard status
   yard usage [--tenant <tenant>] [--since <days>d]
   yard --version | --help
@@ -22,19 +24,29 @@ const USAGE: &str = "usage:
 looked up there, before the function is declared.
 
 SIGNALBOX_URL is where signalbox is, GOODSHED_URL where goodshed is, STATIONMASTER_ACCOUNT who you are, and
-STATIONMASTER_KEY the file with your key.";
+STATIONMASTER_KEY the file with your key. `yard logs` asks logbook, at LOGBOOK_URL. A <time> is such as 10m,
+or 2026-12-30T15:04:05Z; without --since it is the last hour.";
+
+/// The options of `yard logs`, which are logbook's parameters.
+const ASKED: [&str; 8] = [
+    "--since", "--until", "--text", "--level", "--call", "--trace", "--event", "--limit",
+];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (mut args, mut tenant, mut since) = (&args[..], None, None);
+    let (mut args, mut tenant, mut asked) = (&args[..], None, Vec::new());
     loop {
         match *args {
             [ref rest @ .., "--tenant", value] if tenant.is_none() => {
                 (args, tenant) = (rest, Some(value));
             }
-            [ref rest @ .., "--since", value] if since.is_none() => {
-                (args, since) = (rest, Some(value));
+            [ref rest @ .., option, value] if ASKED.contains(&option) => {
+                if asked.iter().any(|(known, _)| *known == &option[2..]) {
+                    break;
+                }
+                asked.insert(0, (&option[2..], value));
+                args = rest;
             }
             _ => break,
         }
@@ -51,8 +63,15 @@ fn main() -> ExitCode {
             spec: Value::Null,
         })
     };
-    // Only usage is over a time.
-    if since.is_some() && args != ["usage"] {
+    // Only usage is over a time too, and it takes nothing else of these.
+    let since = asked.iter().find(|(name, _)| *name == "since");
+    let since = since.map(|(_, value)| *value);
+    let takes_these = match args {
+        ["logs", ..] => true,
+        ["usage"] => asked.len() == usize::from(since.is_some()),
+        _ => asked.is_empty(),
+    };
+    if !takes_these {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
@@ -68,6 +87,12 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ["apply", "-f", path] => apply(path),
+        ["logs"] => ask(async |client| client.logs(tenant, &asked).await),
+        // Only what a component calls `kind/name`, as other words are a mistake.
+        ["logs", thing] if thing.contains('/') => {
+            asked.insert(0, ("about", thing));
+            ask(async |client| client.logs(tenant, &asked).await)
+        }
         ["status"] => ask(async |client| client.status().await),
         ["get", kind] if KINDS.contains(&kind) => {
             ask(async |client| client.list(kind, tenant).await.map(|()| true))
