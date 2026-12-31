@@ -6,8 +6,9 @@ use std::sync::Arc;
 use telegraph::connection::Times;
 use telegraph::deletion::Deletions;
 use telegraph::guard::Guard;
-use telegraph::process;
+use telegraph::log::{self, Shipper};
 use telegraph::trace::Tracer;
+use telegraph::{info, process, warn};
 use tokio::sync::oneshot;
 
 use signalbox::config::Config;
@@ -75,9 +76,21 @@ async fn serve(config: Config) -> Result<(), String> {
     let (settings, storage) = (&config.stationmaster, &config.storage);
     let opened = Guard::open_removing("signalbox", settings, storage, times, &deletions).await;
     let (guard, follow) = opened.map_err(|error| error.to_string())?;
-    let me = guard.identity();
+    let me = guard.identity().clone();
+    let shipper = match &config.logbook {
+        Some(logbook) => {
+            let url = logbook
+                .parse()
+                .map_err(|error| format!("logbook: {error}"))?;
+            let shipper = Shipper::start(&url, "signalbox", Some(me.clone()))
+                .map_err(|error| format!("logbook: {error}"))?;
+            log::send_to(shipper.clone());
+            Some(shipper)
+        }
+        None => None,
+    };
     // stationmaster needs it to know signalbox, and components to know that something is from here.
-    eprintln!("{} has the public key {}", me.name, me.key.public());
+    info!("{} has the public key {}", me.name, me.key.public());
     tokio::spawn(follow);
     let mut asked = vec![
         ("stationmaster", config.stationmaster.url.to_string()),
@@ -93,23 +106,28 @@ async fn serve(config: Config) -> Result<(), String> {
     // Installed before saying we are listening; until then a signal ends the process.
     let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
     let address = server.local_addr().map_err(|error| error.to_string())?;
-    eprintln!("listening on {address}");
+    info!("listening on {address}");
     let (stop, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(server.run_until(async {
         let _ = stopped.await;
     }));
     loop {
         tokio::select! {
-            () = hang_up.asked() => eprintln!("a change of the config needs a restart"),
+            () = hang_up.asked() => warn!("a change of the config needs a restart"),
             () = end.asked() => break,
         }
     }
-    eprintln!("stopping");
+    info!("stopping");
     let _ = stop.send(());
     let finish = async {
         let _ = server.await;
-        // After the last spans have ended.
-        tracer.flush().await;
+        // After the last spans have ended and the last lines were written.
+        let lines = async {
+            if let Some(shipper) = &shipper {
+                shipper.flush().await;
+            }
+        };
+        tokio::join!(tracer.flush(), lines);
     };
     end.finish(finish, "cutting off requests that still run")
         .await;

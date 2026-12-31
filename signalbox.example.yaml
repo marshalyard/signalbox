@@ -10,7 +10,7 @@ registry: goodshed:8070
 roundhouse: http://roundhouse:8090
 # Where goodshed is asked whether it is ready, as `yard status` shows. stationmaster is asked at its `url` below.
 goodshed: http://goodshed:8070
-# Where logbook is asked the same. Default none: without it, logbook is not listed.
+# Where logbook is asked the same, and where signalbox's own lines go. Default none: without it, logbook is not listed.
 # logbook: http://logbook:8030
 stationmaster:
   url: http://localhost:8060

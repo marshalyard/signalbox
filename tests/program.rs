@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use common::registry::{digest, Registry};
 use common::{may, Ready, Yard, DEV, DIGEST, OPS, RESIZE};
 use telegraph::connection::{Health, Usage};
+use telegraph::server::{answer, read, serve};
 use telegraph::testing::{Stationmaster, TIMES};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 
 /// Another signalbox as a program, which knows the same people.
 struct Program {
@@ -493,4 +496,45 @@ events received           1210
     // Another tenant's is not theirs to see.
     let refused = shown(&["usage", "--tenant", "other"], 1).await;
     assert!(refused.contains("403"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_signalbox_says_goes_to_logbook() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let logbook = listener.local_addr().unwrap();
+    let (records, mut received) = mpsc::unbounded_channel();
+    tokio::spawn(serve(listener, 8, std::future::pending(), move |request| {
+        let records = records.clone();
+        async move {
+            // It is also asked whether it is ready.
+            if request.method() == http::Method::POST {
+                let within = Duration::from_secs(5);
+                let body = read(request.into_body(), 1 << 20, within).await.unwrap();
+                let _ = records.send(String::from_utf8(body.to_vec()).unwrap());
+            }
+            answer(http::StatusCode::OK, "{}")
+        }
+    }));
+    let mut yard = Yard::new().await;
+    yard.stop().await;
+    let path = config(&yard);
+    let mut yaml = std::fs::read_to_string(&path).unwrap();
+    yaml.push_str(&format!("logbook: http://{logbook}\n"));
+    std::fs::write(&path, yaml).unwrap();
+    let log = yard.folder.path().join("log");
+    let _signalbox = Program {
+        child: signalbox(&["run", &path])
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        address: String::new(),
+    };
+    let sent = tokio::time::timeout(Duration::from_secs(20), received.recv()).await;
+    let said = std::fs::read_to_string(&log).unwrap();
+    let sent = sent.unwrap_or_else(|_| panic!("{said}")).unwrap();
+    assert!(
+        sent.contains("stationmaster::component/signalbox"),
+        "{sent}"
+    );
+    assert!(sent.contains("listening on "), "{sent}");
 }

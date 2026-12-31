@@ -21,7 +21,7 @@ pub struct Config {
     pub roundhouse: String,
     /// Where goodshed is asked how it is.
     pub goodshed: String,
-    /// Where logbook is asked how it is, if there is one.
+    /// Where logbook is asked how it is, and where signalbox's own lines go, if there is one.
     pub logbook: Option<String>,
     pub stationmaster: Settings,
     /// Absent unless an endpoint is named.

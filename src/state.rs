@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use telegraph::access::Ask;
 use telegraph::connection::{Claim, Feed, Id, Item, Refusal, Times};
 use telegraph::deletion::Deletions;
+use telegraph::error;
 use telegraph::guard::{component, item_id, Guard};
 use telegraph::identity::Name;
 use telegraph::server::{answer, Reply};
@@ -64,7 +65,7 @@ fn refuse(status: StatusCode, problem: impl AsRef<str>) -> Reply {
 
 /// It is our fault. The reason is for the log.
 pub fn failed(problem: impl std::fmt::Display) -> Reply {
-    eprintln!("error: {problem}");
+    error!("{problem}");
     answer(StatusCode::INTERNAL_SERVER_ERROR, "it failed")
 }
 
@@ -599,7 +600,7 @@ impl State {
                     let state = state.clone();
                     let work = tokio::task::spawn_blocking(move || state.heard(own));
                     if let Ok(Err(problem)) = work.await {
-                        eprintln!("error: {problem}");
+                        error!("{problem}");
                     }
                     if heard.changed().await.is_err() {
                         return;
@@ -613,7 +614,7 @@ impl State {
                 let removing = state.clone();
                 let work = tokio::task::spawn_blocking(move || removing.remove_deleted());
                 if let Err(problem) = work.await {
-                    eprintln!("error: {problem}");
+                    error!("{problem}");
                 }
                 // Also without being asked, as what drains takes a while.
                 tokio::select! {
@@ -631,7 +632,7 @@ impl State {
                 Ok(true) => self.deletions.done(&tenant),
                 Ok(false) => {}
                 Err(problem) => {
-                    eprintln!("error: cannot remove tenant {tenant}: {problem}");
+                    error!("cannot remove tenant {tenant}: {problem}");
                     self.deletions.failed(&tenant, &problem);
                 }
             }

@@ -133,6 +133,9 @@ yard logs delete function/resize --tenant shop --since 10m --until 0s
 to be said, `--until 0s` is now, and nothing brings the lines back. It takes `logbook:DeleteLines`, which operators and
 admins have. Change the password too, as someone may have read it.
 
+With `logbook:` in the config, what signalbox itself says on standard error goes there too, about
+`stationmaster::component/signalbox`.
+
 ## Limits for now
 
 Let only people whom you trust create functions:
