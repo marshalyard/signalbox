@@ -124,6 +124,8 @@ $ yard logs function/resize --tenant shop --since 10m
   goes on after the last line it has. It ends if you are refused.
 - It takes `logbook:SearchLines` on each function, which `admin` and `developer` cover. It says so if there are lines
   that you may not read.
+- `yard logs --installation` shows what the components say themselves, such as that pointsman cannot delete old
+  segments, and `yard logs --installation component/pointsman` those of one. It takes an operator.
 
 ```sh
 yard logs delete function/resize --tenant shop --since 10m --until 0s

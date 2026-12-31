@@ -254,7 +254,7 @@ impl Client {
     }
 
     /// Prints the lines of a tenant that `asked` picks, as parameters of logbook's address.
-    pub async fn logs(&self, tenant: &str, asked: &[(&str, &str)]) -> Result<bool, String> {
+    pub async fn logs(&self, tenant: Option<&str>, asked: &[(&str, &str)]) -> Result<bool, String> {
         let path = logs::path(tenant, asked);
         let answer = self.logbook.send(Method::GET, &path, "").await?;
         let status = answer.status;
@@ -285,7 +285,11 @@ impl Client {
     }
 
     /// Like [`logs`](Self::logs), and goes on with the lines that come.
-    pub async fn follow(&self, tenant: &str, asked: &[(&str, &str)]) -> Result<bool, String> {
+    pub async fn follow(
+        &self,
+        tenant: Option<&str>,
+        asked: &[(&str, &str)],
+    ) -> Result<bool, String> {
         logs::follow(&self.logbook, tenant, asked).await
     }
 

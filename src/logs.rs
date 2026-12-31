@@ -11,9 +11,13 @@ use hyper::body::Incoming;
 use serde_json::Value;
 use telegraph::client::Api;
 
-/// The address of the lines of a tenant that `asked` picks.
-pub fn path(tenant: &str, asked: &[(&str, &str)]) -> String {
-    with(format!("/v1/tenants/{}/lines", encoded(tenant)), asked)
+/// The address of the lines that `asked` picks: of a tenant, or without one of the installation.
+pub fn path(tenant: Option<&str>, asked: &[(&str, &str)]) -> String {
+    let path = match tenant {
+        Some(tenant) => format!("/v1/tenants/{}/lines", encoded(tenant)),
+        None => "/v1/lines".into(),
+    };
+    with(path, asked)
 }
 
 /// The address where the lines that `asked` picks are deleted.
@@ -162,9 +166,13 @@ impl Shown {
     }
 }
 
-/// Prints the lines of a tenant that `asked` picks, and then each that comes, until it is stopped or
+/// Prints the lines that `asked` picks, and then each that comes, until it is stopped or
 /// refused. A lost connection is made again.
-pub async fn follow(logbook: &Api, tenant: &str, asked: &[(&str, &str)]) -> Result<bool, String> {
+pub async fn follow(
+    logbook: &Api,
+    tenant: Option<&str>,
+    asked: &[(&str, &str)],
+) -> Result<bool, String> {
     let named = named(asked);
     let mut shown = Shown::default();
     let mut pause = PAUSE.0;

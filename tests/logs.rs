@@ -291,3 +291,49 @@ async fn nothing_is_deleted_unless_it_is_said_in_full() {
         assert!(ran.asked.is_empty(), "{args:?}: {:?}", ran.asked);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lines_of_the_installation() {
+    let body = concat!(
+        r#"{"time":"2026-12-30T15:04:05.123Z","about":"stationmaster::component/pointsman","text":"a"}"#,
+        "\n",
+    );
+    let ran = yard(&["logs", "--installation"], 200, body, &[]).await;
+    assert_eq!(ran.output.status.code(), Some(0), "{}", ran.err());
+    assert_eq!(ran.out(), "15:04:05.123  component/pointsman        a\n");
+    assert_eq!(ran.asked, [("/v1/lines".to_string(), true)]);
+
+    let args = [
+        "logs",
+        "--installation",
+        "component/pointsman",
+        "--since",
+        "10m",
+    ];
+    let ran = yard(&args, 200, body, &[]).await;
+    assert_eq!(ran.out(), "15:04:05.123        a\n");
+    let asked = "/v1/lines?about=component%2Fpointsman&since=10m";
+    assert_eq!(ran.asked[0].0, asked);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_installation_is_of_no_tenant_and_nothing_of_it_is_deleted() {
+    for args in [
+        &["logs", "--installation", "--tenant", "shop"][..],
+        &[
+            "logs",
+            "delete",
+            "component/pointsman",
+            "--installation",
+            "--since",
+            "1h",
+            "--until",
+            "0s",
+        ],
+        &["status", "--installation"],
+    ] {
+        let ran = yard(args, 200, "", &[]).await;
+        assert_eq!(ran.output.status.code(), Some(2), "{args:?}: {}", ran.err());
+        assert_eq!(ran.asked, [], "{args:?}");
+    }
+}

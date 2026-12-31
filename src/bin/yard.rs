@@ -16,6 +16,7 @@ const USAGE: &str = "usage:
   yard delete function|subscription/<name> [--tenant <tenant>]
   yard logs [function/<name>] [--tenant <tenant>] [--follow] [--since <time>] [--until <time>] [--text <text>]
             [--level <level>] [--call <id>] [--trace <id>] [--event <id>] [--limit <number>]
+  yard logs --installation [component/<name>] [the same options]
   yard logs delete function/<name> --since <time> --until <time> [--tenant <tenant>]
   yard status
   yard usage [--tenant <tenant>] [--since <days>d]
@@ -27,7 +28,8 @@ looked up there, before the function is declared.
 SIGNALBOX_URL is where signalbox is, GOODSHED_URL where goodshed is, STATIONMASTER_ACCOUNT who you are, and
 STATIONMASTER_KEY the file with your key. `yard logs` asks logbook, at LOGBOOK_URL. A <time> is such as 10m,
 or 2026-12-30T15:04:05Z; without --since it is the last hour. `yard logs delete` takes both, and nothing brings
-the lines back; `--until 0s` is now.";
+the lines back; `--until 0s` is now. `--installation` shows what the components say themselves, which only
+operators may read.";
 
 /// The options of `yard logs`, which are logbook's parameters.
 const ASKED: [&str; 8] = [
@@ -37,9 +39,13 @@ const ASKED: [&str; 8] = [
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // The one option that takes no value.
+    // The options that take no value.
     let follow = args.contains(&"--follow");
-    let args: Vec<&str> = args.into_iter().filter(|arg| *arg != "--follow").collect();
+    let installation = args.contains(&"--installation");
+    let args: Vec<&str> = args
+        .into_iter()
+        .filter(|arg| !["--follow", "--installation"].contains(arg))
+        .collect();
     let (mut args, mut tenant, mut asked) = (&args[..], None, Vec::new());
     loop {
         match *args {
@@ -56,7 +62,11 @@ fn main() -> ExitCode {
             _ => break,
         }
     }
+    // Lines of the installation are of no tenant, and only `yard logs` shows them.
+    let wrong = installation
+        && (tenant.is_some() || args.first() != Some(&"logs") || args.get(1) == Some(&"delete"));
     let tenant = tenant.unwrap_or(DEFAULT);
+    let of = (!installation).then_some(tenant);
     // What `function/resize` and the like name.
     let one = |thing: &str| {
         let (kind, name) = thing.split_once('/')?;
@@ -83,7 +93,7 @@ fn main() -> ExitCode {
         ["usage"] => asked.len() == usize::from(since.is_some()),
         _ => asked.is_empty(),
     };
-    if !takes_these || (follow && args.first() != Some(&"logs")) {
+    if wrong || !takes_these || (follow && args.first() != Some(&"logs")) {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
@@ -99,7 +109,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ["apply", "-f", path] => apply(path),
-        ["logs"] => logs(tenant, &asked, follow),
+        ["logs"] => logs(of, &asked, follow),
         ["logs", "delete", thing] if thing.contains('/') => {
             asked.insert(0, ("about", thing));
             ask(async |client| client.delete_logs(tenant, &asked).await)
@@ -107,7 +117,7 @@ fn main() -> ExitCode {
         // Only what a component calls `kind/name`, as other words are a mistake.
         ["logs", thing] if thing.contains('/') => {
             asked.insert(0, ("about", thing));
-            logs(tenant, &asked, follow)
+            logs(of, &asked, follow)
         }
         ["status"] => ask(async |client| client.status().await),
         ["get", kind] if KINDS.contains(&kind) => {
@@ -137,7 +147,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn logs(tenant: &str, asked: &[(&str, &str)], follow: bool) -> Result<bool, String> {
+fn logs(tenant: Option<&str>, asked: &[(&str, &str)], follow: bool) -> Result<bool, String> {
     ask(async |client| {
         if follow {
             client.follow(tenant, asked).await
