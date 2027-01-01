@@ -219,10 +219,17 @@ fn target(path: &str) -> Option<Target<'_>> {
         return None;
     }
     Some(match parts[..] {
-        ["tenants", tenant, kind @ ("function" | "subscription")] => {
+        // Of the installation, and given to tenants.
+        [kind @ "host"] => Target::Things { kind, tenant: "" },
+        [kind @ "host", name] => Target::Thing {
+            kind,
+            tenant: "",
+            name,
+        },
+        ["tenants", tenant, kind @ ("function" | "subscription" | "route")] => {
             Target::Things { kind, tenant }
         }
-        ["tenants", tenant, kind @ ("function" | "subscription"), name] => {
+        ["tenants", tenant, kind @ ("function" | "subscription" | "route"), name] => {
             Target::Thing { kind, tenant, name }
         }
         ["tenants", tenant, "changes"] => Target::Changes { tenant },

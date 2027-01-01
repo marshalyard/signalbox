@@ -4,16 +4,15 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::Value;
-use signalbox::client::{documents, Client, Document};
+use signalbox::client::{documents, Client, Document, KINDS};
 use signalbox::store::DAYS;
 use telegraph::tenant::DEFAULT;
 
-const KINDS: [&str; 2] = ["function", "subscription"];
 const USAGE: &str = "usage:
   yard apply -f <file.yaml>
-  yard get function|subscription [--tenant <tenant>]
-  yard get function|subscription/<name> [--tenant <tenant>]
-  yard delete function|subscription/<name> [--tenant <tenant>]
+  yard get <kind> [--tenant <tenant>]
+  yard get <kind>/<name> [--tenant <tenant>]
+  yard delete <kind>/<name> [--tenant <tenant>]
   yard logs [function/<name>] [--tenant <tenant>] [--follow] [--since <time>] [--until <time>] [--text <text>]
             [--level <level>] [--call <id>] [--trace <id>] [--event <id>] [--limit <number>]
   yard logs --installation [component/<name>] [the same options]
@@ -21,6 +20,8 @@ const USAGE: &str = "usage:
   yard status
   yard usage [--tenant <tenant>] [--since <days>d]
   yard --version | --help
+
+A <kind> is function, subscription, route or host. Hosts belong to no tenant and are for operators.
 
 `code` in a file can name a file, as ./resize.wasm, or a tag, as resize:v1. It is pushed to goodshed, or
 looked up there, before the function is declared.
@@ -70,10 +71,10 @@ fn main() -> ExitCode {
     // What `function/resize` and the like name.
     let one = |thing: &str| {
         let (kind, name) = thing.split_once('/')?;
-        let kind = KINDS.into_iter().find(|known| *known == kind)?;
+        let (_, kind) = KINDS.into_iter().find(|(_, known)| *known == kind)?;
         Some(Document {
             kind,
-            tenant: tenant.into(),
+            tenant: if kind == "host" { "" } else { tenant }.into(),
             name: name.into(),
             spec: Value::Null,
         })
@@ -120,7 +121,7 @@ fn main() -> ExitCode {
             logs(of, &asked, follow)
         }
         ["status"] => ask(async |client| client.status().await),
-        ["get", kind] if KINDS.contains(&kind) => {
+        ["get", kind] if KINDS.iter().any(|(_, known)| *known == kind) => {
             ask(async |client| client.list(kind, tenant).await.map(|()| true))
         }
         ["get", thing] if one(thing).is_some() => {

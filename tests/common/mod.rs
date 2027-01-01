@@ -134,15 +134,23 @@ impl Yard {
             stationmaster: "http://127.0.0.1:1".into(),
             running: None,
         };
-        let actions = ["roundhouse:*", "pointsman:*", "signalbox:ReadChanges"];
+        let actions = [
+            "roundhouse:*",
+            "pointsman:*",
+            "gatehouse:*",
+            "signalbox:ReadChanges",
+        ];
         yard.may(DEV, &actions, "*:shop:*");
-        yard.may(OPS, &["signalbox:*"], "*::*");
+        yard.may(OPS, &["signalbox:*", "gatehouse:*"], "*::*");
         let roundhouse = yard.station.identity("stationmaster::component/roundhouse");
         yard.station
             .set(roundhouse.name.as_str(), &signs(&roundhouse, &[]));
         let pointsman = yard.station.identity("stationmaster::component/pointsman");
         yard.station
             .set(pointsman.name.as_str(), &signs(&pointsman, &[]));
+        let gatehouse = yard.station.identity("stationmaster::component/gatehouse");
+        yard.station
+            .set(gatehouse.name.as_str(), &signs(&gatehouse, &[]));
         yard.start().await;
         yard.station.settled().await;
         yard
@@ -303,6 +311,11 @@ impl Yard {
             .await
     }
 
+    /// Stands for gatehouse, which holds items of several kinds.
+    pub async fn gatehouse(&self) -> Roundhouse {
+        self.component("gatehouse", "", "gatehouse", None).await
+    }
+
     async fn component(
         &self,
         own: &str,
@@ -348,7 +361,7 @@ impl Yard {
     }
 }
 
-/// What a component does: it holds items of one kind, and says what the test wants of some.
+/// What a component does: it holds items of one kind, or of any if that is empty, and says what the test wants of some.
 #[derive(Clone, Default)]
 pub struct Fake {
     kind: &'static str,
@@ -401,7 +414,7 @@ impl Fake {
 
 impl Apply for Fake {
     async fn set(&mut self, item: &Item) -> Result<Progress, String> {
-        assert_eq!(item.id.kind, self.kind);
+        assert!(self.kind.is_empty() || item.id.kind == self.kind);
         self.change(&item.id.name, Some(item.spec.clone()))
     }
 

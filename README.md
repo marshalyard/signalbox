@@ -4,8 +4,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 
 You tell signalbox what should exist, and it keeps the components matching that. `yard` is its command.
 
-> **Status: being built.** Functions and subscriptions work: `yard` pushes the code, what you declare here runs on
-> roundhouse, and pointsman sends it the events that match. `yard status` shows how the components are, `yard usage` what a tenant used, and `yard logs` what its functions printed. Destinations outside and quotas are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
+> **Status: being built.** Functions, subscriptions and routes work: `yard` pushes the code, what you declare here runs
+> on roundhouse, pointsman sends it the events that match, and gatehouse the requests. `yard status` shows how the components are, `yard usage` what a tenant used, and `yard logs` what its functions printed. APIs from OpenAPI documents, destinations outside and quotas are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
 > covers the whole.
 
 ## Set it up
@@ -17,8 +17,9 @@ The image is `ghcr.io/marshalyard/signalbox`, with `yard` in it as well.
 
 1. signalbox needs [stationmaster](https://github.com/marshalyard/stationmaster): set `stationmaster` in its file, start
    it, and register the key that it prints as a `Component`.
-2. Give [roundhouse](https://github.com/marshalyard/roundhouse#with-signalbox) and
-   [pointsman](https://github.com/marshalyard/pointsman#with-signalbox) a `signalbox:` section with that key.
+2. Give [roundhouse](https://github.com/marshalyard/roundhouse#with-signalbox),
+   [pointsman](https://github.com/marshalyard/pointsman#with-signalbox) and, if you have it,
+   [gatehouse](https://github.com/marshalyard/gatehouse#with-signalbox) a `signalbox:` section with that key.
 3. Set `roundhouse` in signalbox's file to where pointsman reaches it.
 
 ## Use it
@@ -72,6 +73,33 @@ retry: { max_attempts: 10 }                   # also concurrency, timeout and de
   function that one delivers to cannot be deleted.
 - **Making one takes two permissions:** `pointsman:PutSubscription` on it, and `roundhouse:CallFunction` on the
   function.
+
+## Routes
+
+A route gives a function an address, on a host that an operator gave to the tenant:
+
+```yaml
+kind: Host                                    # applied by an operator, in a file of its own
+name: shop.example
+tenant: shop
+```
+
+```yaml
+kind: Route
+tenant: shop
+name: orders
+host: shop.example
+path: /orders/*
+to: orders-api                                # a function of the same tenant
+access: stationmaster                         # or public, function, or an authorizer
+```
+
+- **The other fields** are those of [gatehouse](https://github.com/marshalyard/gatehouse#use), which also says what is
+  wrong with them. A route that it refuses stays as it was, and nothing else waits for that.
+- **gatehouse hears of a route once roundhouse has its functions,** the authorizer included. They and the host cannot be
+  deleted before the route.
+- **Making one takes** `gatehouse:PutRoute` on it and `roundhouse:CallFunction` on each of its functions, and
+  `gatehouse:OpenRoute` unless `access` is `stationmaster`. A host takes `gatehouse:PutHost`.
 
 ## Health
 
@@ -146,15 +174,16 @@ Let only people whom you trust create functions:
 
 ## A deleted tenant
 
-When stationmaster says that a tenant was deleted, signalbox removes its subscriptions, then its functions, and then
-what was counted of it. It refuses to create anything in that tenant from then on. The record of who changed what stays.
+When stationmaster says that a tenant was deleted, signalbox removes its routes and hosts, its subscriptions, then its
+functions, and then what was counted of it. It refuses to create anything in that tenant from then on. The record of who changed what stays.
 
 ## API
 
-As the [conventions](https://marshalyard.github.io/docs/architecture/api.html) say: `function` and `subscription` in a
-tenant, `changes` and `usage?days=` of a tenant, and `component` for operators, whose `status.health` holds `state`, `reason`, `version`
+As the [conventions](https://marshalyard.github.io/docs/architecture/api.html) say: `function`, `subscription` and `route` in a
+tenant, `host` for operators, `changes` and `usage?days=` of a tenant, and `component` for operators, whose `status.health` holds `state`, `reason`, `version`
 and `for_seconds`. `DELETE` answers `202`, and what is deleted is `draining`
-until its component has let go of it: roundhouse of a function, pointsman of a subscription.
+until its component has let go of it: roundhouse of a function, pointsman of a subscription, gatehouse of a
+route or a host.
 
 | State | Meaning |
 |---|---|

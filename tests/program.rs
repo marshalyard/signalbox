@@ -529,12 +529,48 @@ async fn what_signalbox_says_goes_to_logbook() {
             .unwrap(),
         address: String::new(),
     };
-    let sent = tokio::time::timeout(Duration::from_secs(20), received.recv()).await;
-    let said = std::fs::read_to_string(&log).unwrap();
-    let sent = sent.unwrap_or_else(|_| panic!("{said}")).unwrap();
-    assert!(
-        sent.contains("stationmaster::component/signalbox"),
-        "{sent}"
+    // They can come in several parts.
+    let mut sent = String::new();
+    while !["stationmaster::component/signalbox", "listening on "]
+        .iter()
+        .all(|text| sent.contains(text))
+    {
+        let more = tokio::time::timeout(Duration::from_secs(20), received.recv()).await;
+        let said = std::fs::read_to_string(&log).unwrap();
+        sent += &more.unwrap_or_else(|_| panic!("{said}\n{sent}")).unwrap();
+    }
+}
+
+/// An operator gives the host. The route comes first in its file, although it needs the function.
+#[tokio::test(flavor = "multi_thread")]
+async fn yard_applies_routes_and_hosts() {
+    let yard = Yard::new().await;
+    let (_roundhouse, _gatehouse) = (yard.roundhouse().await, yard.gatehouse().await);
+    let file = yard.folder.path().join("file.yaml");
+    let file = file.to_str().unwrap();
+    let ask = async |who: &str, args: &[&str]| {
+        said(
+            &ask_as(&yard, who, &yard.address, "http://127.0.0.1:1", args).await,
+            0,
+        )
+    };
+    std::fs::write(file, "kind: Host\ntenant: shop\nname: shop.example\n").unwrap();
+    let applied = ask(OPS, &["apply", "-f", file]).await;
+    assert_eq!(
+        applied.split_whitespace().collect::<Vec<_>>(),
+        ["host/shop.example", "live"]
     );
-    assert!(sent.contains("listening on "), "{sent}");
+    let text = format!(
+        "kind: Route\ntenant: shop\nname: web\nhost: shop.example\npath: /*\nto: resize\naccess: public\n\
+         ---\nkind: Function\ntenant: shop\nname: resize\nruntime: wasm\ncode: resize@{DIGEST}\n"
+    );
+    std::fs::write(file, text).unwrap();
+    let applied = ask(DEV, &["apply", "-f", file]).await;
+    assert_eq!(applied.matches("live").count(), 2, "{applied}");
+    let listed = ask(OPS, &["get", "host"]).await;
+    assert!(listed.starts_with("host/shop.example "), "{listed}");
+    let gone = ask(DEV, &["delete", "route/web", "--tenant", "shop"]).await;
+    assert!(gone.ends_with("deleted\n"), "{gone}");
+    let gone = ask(OPS, &["delete", "host/shop.example"]).await;
+    assert!(gone.ends_with("deleted\n"), "{gone}");
 }

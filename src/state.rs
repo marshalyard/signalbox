@@ -20,14 +20,21 @@ use telegraph::tenant::{check_name, DEFAULT};
 use crate::function::Function;
 use crate::health::{said, Watch};
 use crate::metrics::Counts;
+use crate::route::{Host, Route};
 use crate::store::{Reported, Spec, Store, Thing};
 use crate::subscription::Subscription;
 use crate::usage::accepted;
 
 /// The components that are told what to run.
-const COMPONENTS: [&str; 2] = ["roundhouse", "pointsman"];
+const COMPONENTS: [&str; 3] = ["roundhouse", "pointsman", GATEHOUSE];
+/// An installation may be without it.
+const GATEHOUSE: &str = "gatehouse";
 const FUNCTION: &str = "function";
 const SUBSCRIPTION: &str = "subscription";
+const ROUTE: &str = "route";
+const HOST: &str = "host";
+/// In the order in which a tenant loses them, so that nothing leads to what has gone.
+const KINDS: [&str; 4] = [ROUTE, HOST, SUBSCRIPTION, FUNCTION];
 /// The most things, and the most changes, that are given at once.
 const THINGS: usize = 1000;
 const CHANGES: usize = 100;
@@ -81,6 +88,8 @@ fn wrong(problem: impl AsRef<str>) -> Reply {
 fn owner(kind: &str) -> (&'static str, &'static str) {
     match kind {
         SUBSCRIPTION => ("pointsman", "Subscription"),
+        ROUTE => (GATEHOUSE, "Route"),
+        HOST => (GATEHOUSE, "Host"),
         _ => ("roundhouse", "Function"),
     }
 }
@@ -97,6 +106,23 @@ fn function(tenant: &str, own: &str) -> Result<Name, Reply> {
 
 fn own_name(name: &Name) -> &str {
     name.as_str().rsplit('/').next().unwrap_or_default()
+}
+
+/// The tenant that a thing is for. A host is the installation's, and given to one.
+fn tenant_of<'a>(name: &'a Name, thing: &'a Thing) -> &'a str {
+    match &thing.spec {
+        Spec::Host(host) => &host.tenant,
+        _ => name.tenant(),
+    }
+}
+
+/// The functions of its tenant that have to be there first.
+fn needs(spec: &Spec) -> Vec<&str> {
+    match spec {
+        Spec::Subscription(spec) => vec![&spec.to],
+        Spec::Route(spec) => spec.functions(),
+        Spec::Function(_) | Spec::Host(_) => Vec::new(),
+    }
 }
 
 fn item(name: &Name, thing: &Thing) -> Item {
@@ -176,19 +202,21 @@ impl State {
     }
 
     /// Removes what is left of a deleted tenant, and says whether that is nothing. Its functions are
-    /// deleted once no subscription is left, so that no event is sent to one that has gone.
+    /// deleted once no route and no subscription is left, so that nothing is sent to one that has gone.
     fn remove_tenant(&self, tenant: &str) -> Result<bool, String> {
         let who = "the deletion of the tenant";
         let mut all = self.all();
-        for kind in [SUBSCRIPTION, FUNCTION] {
-            let its = |name: &Name| name.tenant() == tenant && name.kind() == kind;
-            let there = all.things.iter();
-            let there = there.filter(|(name, thing)| its(name) && !thing.draining);
+        for kind in KINDS {
+            let its = |(name, thing): &(&Name, &Thing)| {
+                tenant_of(name, thing) == tenant && name.kind() == kind
+            };
+            let there = all.things.iter().filter(its);
+            let there = there.filter(|(_, thing)| !thing.draining);
             let names: Vec<Name> = there.map(|(name, _)| name.clone()).collect();
             for name in names {
                 self.drop_thing(&mut all, who, &name)?;
             }
-            if all.things.keys().any(its) {
+            if all.things.iter().any(|one| its(&one)) {
                 return Ok(false);
             }
         }
@@ -204,36 +232,54 @@ impl State {
         }
     }
 
-    /// Whether pointsman may be told this: roundhouse has the function, or pointsman delivers to it
-    /// already.
-    fn may_go(&self, all: &All, tenant: &str, spec: &Subscription, held: &Value) -> bool {
-        if held["url"] == self.url(tenant, &spec.to) {
-            return true;
+    /// What the component of a thing is to be told of it.
+    fn wanted(&self, tenant: &str, spec: &Spec) -> Value {
+        match spec {
+            Spec::Function(spec) => spec.item(&self.registry, tenant),
+            Spec::Subscription(spec) => spec.item(&self.url(tenant, &spec.to)),
+            Spec::Route(_) | Spec::Host(_) => json!(spec),
         }
-        let Ok(name) = function(tenant, &spec.to) else {
-            return false;
-        };
-        let Some(thing) = all.things.get(&name).filter(|thing| !thing.draining) else {
-            return false;
-        };
-        let id = item_id(&name);
-        all.reported.get(name.component()).is_some_and(|last| {
-            last.revision >= thing.revision
-                && reason(&last.refused, &id).is_none()
-                && reason(&last.working, &id).is_none()
-        })
     }
 
-    /// Tells pointsman of the subscriptions that were held back and need not be any more.
+    /// Whether what a component holds leads to this function already.
+    fn leads_to(&self, held: &Value, tenant: &str, function: &str) -> bool {
+        held["url"] == self.url(tenant, function)
+            || held["to"] == function
+            || held["access"]["authorizer"]["function"] == function
+    }
+
+    /// A function that is needed for this, and that roundhouse does not have yet. One that the
+    /// component uses already, by what it holds, is there.
+    fn lacks<'a>(&self, all: &All, tenant: &str, spec: &'a Spec, held: &Value) -> Option<&'a str> {
+        let is_there = |own: &str| {
+            let Ok(name) = function(tenant, own) else {
+                return false;
+            };
+            let Some(thing) = all.things.get(&name).filter(|thing| !thing.draining) else {
+                return false;
+            };
+            let id = item_id(&name);
+            all.reported.get(name.component()).is_some_and(|last| {
+                last.revision >= thing.revision
+                    && reason(&last.refused, &id).is_none()
+                    && reason(&last.working, &id).is_none()
+            })
+        };
+        let mut needs = needs(spec).into_iter();
+        needs.find(|own| !self.leads_to(held, tenant, own) && !is_there(own))
+    }
+
+    /// Tells components of the things that were held back and need not be any more.
     fn release(&self, all: &mut All) -> Result<(), String> {
         let waiting = all.things.iter().filter_map(|(name, thing)| {
-            let Spec::Subscription(spec) = &thing.spec else {
+            if thing.draining || needs(&thing.spec).is_empty() {
                 return None;
-            };
-            let item = spec.item(&self.url(name.tenant(), &spec.to));
-            let goes = !thing.draining
-                && item != thing.item
-                && self.may_go(all, name.tenant(), spec, &thing.item);
+            }
+            let item = self.wanted(name.tenant(), &thing.spec);
+            let goes = item != thing.item
+                && self
+                    .lacks(all, name.tenant(), &thing.spec, &thing.item)
+                    .is_none();
             goes.then(|| (name.clone(), item))
         });
         for (name, item) in waiting.collect::<Vec<_>>() {
@@ -284,18 +330,35 @@ impl State {
         let (component, word) = owner(kind);
         self.allowed(caller, &format!("{component}:Put{word}"), &name)?;
         // Both become a part of an address.
-        check_name(own).map_err(wrong)?;
-        check_name(tenant).map_err(|problem| wrong(format!("tenant: {problem}")))?;
+        if kind != HOST {
+            check_name(own).map_err(wrong)?;
+            check_name(tenant).map_err(|problem| wrong(format!("tenant: {problem}")))?;
+        }
         let spec = match kind {
-            SUBSCRIPTION => {
-                let spec = Subscription::read(fields).map_err(wrong)?;
-                // Or one could have a function called that they may not call.
-                let target = function(tenant, &spec.to)?;
-                self.allowed(caller, "roundhouse:CallFunction", &target)?;
-                Spec::Subscription(spec)
+            SUBSCRIPTION => Spec::Subscription(Subscription::read(fields).map_err(wrong)?),
+            ROUTE => {
+                let spec = Route::read(fields).map_err(wrong)?;
+                if spec.is_open() {
+                    self.allowed(caller, "gatehouse:OpenRoute", &name)?;
+                }
+                Spec::Route(Box::new(spec))
             }
+            HOST => Spec::Host(Host::read(own, fields).map_err(wrong)?),
             _ => Spec::Function(Function::read(fields).map_err(wrong)?),
         };
+        for target in needs(&spec) {
+            // Or one could have a function called that they may not call.
+            self.allowed(
+                caller,
+                "roundhouse:CallFunction",
+                &function(tenant, target)?,
+            )?;
+        }
+        let tenant = match &spec {
+            Spec::Host(host) => host.tenant.clone(),
+            _ => tenant.to_string(),
+        };
+        let tenant = tenant.as_str();
         let mut all = self.all();
         if self.deletions.is_deleted(tenant) {
             let problem = format!("tenant `{tenant}` was deleted");
@@ -307,22 +370,20 @@ impl State {
         let is_new = there.is_none();
         if there.is_none_or(|thing| thing.spec != spec) {
             let held = before.map_or(Value::Null, |thing| thing.item.clone());
-            let item = match &spec {
-                Spec::Function(spec) => spec.item(&self.registry, tenant),
-                Spec::Subscription(spec) => {
-                    let target = all.things.get(&function(tenant, &spec.to)?);
-                    if target.is_none_or(|thing| thing.draining) {
-                        let to = &spec.to;
-                        let problem = format!("there is no function `{to}` in tenant `{tenant}`");
-                        return Err(wrong(problem));
-                    }
-                    if self.may_go(&all, tenant, spec, &held) {
-                        spec.item(&self.url(tenant, &spec.to))
-                    } else {
-                        // pointsman keeps what it has until then.
-                        held.clone()
-                    }
+            for to in needs(&spec) {
+                let target = all.things.get(&function(tenant, to)?);
+                if target.is_none_or(|thing| thing.draining) {
+                    let problem = format!("there is no function `{to}` in tenant `{tenant}`");
+                    return Err(wrong(problem));
                 }
+            }
+            if let Some(before) = before.filter(|before| tenant_of(&name, before) != tenant) {
+                self.unused(&all, &name, before)?;
+            }
+            let item = match self.lacks(&all, tenant, &spec, &held) {
+                None => self.wanted(tenant, &spec),
+                // Its component keeps what it has until then.
+                Some(_) => held,
             };
             let before = all.things.get(&name).cloned();
             let after = Some((spec, item));
@@ -356,12 +417,7 @@ impl State {
         let mut all = self.all();
         let thing = all.things.get(&name).cloned().ok_or_else(missing)?;
         check(Some(thing.revision))?;
-        if kind == FUNCTION {
-            if let Some(by) = self.subscribed(&all, tenant, own) {
-                let problem = format!("subscription/{by} delivers to it; delete that first");
-                return Err(refuse(StatusCode::CONFLICT, problem));
-            }
-        }
+        self.unused(&all, &name, &thing)?;
         if !thing.draining {
             let gone = self.drop_thing(&mut all, caller.as_str(), &name);
             return gone.map_err(failed)?.ok_or_else(missing);
@@ -389,16 +445,34 @@ impl State {
         Ok(shown)
     }
 
-    /// A subscription that names this function, or still delivers to it.
-    fn subscribed(&self, all: &All, tenant: &str, function: &str) -> Option<String> {
-        let url = self.url(tenant, function);
-        let found = all.things.iter().find(|(name, thing)| {
-            let Spec::Subscription(spec) = &thing.spec else {
+    /// Refuses to take away a function or a host that something else needs, or is still used for it.
+    fn unused(&self, all: &All, name: &Name, thing: &Thing) -> Result<(), Reply> {
+        let (own, tenant) = (own_name(name), tenant_of(name, thing));
+        let uses = |(other, by): &(&Name, &Thing)| {
+            if other.tenant() != tenant {
                 return false;
-            };
-            name.tenant() == tenant && (spec.to == function || thing.item["url"] == url)
-        });
-        found.map(|(name, _)| own_name(name).to_string())
+            }
+            match (&thing.spec, &by.spec) {
+                (Spec::Function(_), spec) => {
+                    needs(spec).contains(&own)
+                        || !needs(spec).is_empty() && self.leads_to(&by.item, tenant, own)
+                }
+                (Spec::Host(_), Spec::Route(route)) => {
+                    let held = by.item["host"].as_str();
+                    route.is_on(own) || held.is_some_and(|held| held.eq_ignore_ascii_case(own))
+                }
+                _ => false,
+            }
+        };
+        let Some((by, _)) = all.things.iter().find(uses) else {
+            return Ok(());
+        };
+        let (kind, by) = (by.kind(), own_name(by));
+        let problem = match kind {
+            SUBSCRIPTION => format!("subscription/{by} delivers to it; delete that first"),
+            _ => format!("{kind}/{by} of tenant `{tenant}` needs it; delete that first"),
+        };
+        Err(refuse(StatusCode::CONFLICT, problem))
     }
 
     pub fn get(&self, caller: &Name, kind: &str, tenant: &str, own: &str) -> Result<Value, Reply> {
@@ -480,10 +554,23 @@ impl State {
         Ok(self.show_asked(asked.ok_or_else(missing)?))
     }
 
+    /// Whether it is, or should be, a part of this installation.
+    fn is_part(&self, all: &All, own: &str) -> bool {
+        own != GATEHOUSE
+            || self.feeds[own].seen().connected
+            || all.reported.contains_key(own)
+            || all.things.keys().any(|name| name.component() == own)
+    }
+
     pub fn components(&self, caller: &Name) -> Result<Value, Reply> {
         let whole: Result<Name, String> = "signalbox::component".parse();
         self.allowed(caller, "signalbox:ReadComponent", &whole.map_err(failed)?)?;
-        let connected = COMPONENTS.iter().filter_map(|own| {
+        let mut parts = COMPONENTS.to_vec();
+        {
+            let all = self.all();
+            parts.retain(|own| self.is_part(&all, own));
+        }
+        let connected = parts.into_iter().filter_map(|own| {
             let feed = self.feeds.get(own)?;
             Some(self.show_component(own, feed))
         });
@@ -534,10 +621,12 @@ impl State {
 
     /// What became of a thing.
     fn status(&self, all: &All, name: &Name, thing: &Thing) -> Value {
-        if let Spec::Subscription(spec) = &thing.spec {
-            let wanted = spec.item(&self.url(name.tenant(), &spec.to));
-            if !thing.draining && thing.item != wanted {
-                let why = format!("waits for function/{}", spec.to);
+        if !thing.draining && !needs(&thing.spec).is_empty() {
+            let tenant = name.tenant();
+            if thing.item != self.wanted(tenant, &thing.spec) {
+                let lacks = self.lacks(all, tenant, &thing.spec, &thing.item);
+                let why = lacks.map(|function| format!("waits for function/{function}"));
+                let why = why.unwrap_or_else(|| "is about to be sent".into());
                 return json!({"state": "pending", "reason": why});
             }
         }
@@ -705,15 +794,14 @@ impl State {
 
     pub fn counts(&self) -> Counts {
         let all = self.all();
-        let components = self.feeds.iter();
+        let components = self.feeds.iter().filter(|(own, _)| self.is_part(&all, own));
         let count = |kind: &str| {
             let there = all.things.iter();
             let there = there.filter(|(name, thing)| name.kind() == kind && !thing.draining);
             there.count()
         };
         Counts {
-            functions: count(FUNCTION),
-            subscriptions: count(SUBSCRIPTION),
+            things: KINDS.iter().map(|kind| (*kind, count(kind))).collect(),
             revision: all.store.revision().unwrap_or(0),
             components: components
                 .map(|(own, feed)| (*own, feed.seen().connected))

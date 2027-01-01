@@ -12,6 +12,7 @@ pub use telegraph::store::Change;
 use telegraph::store::{self, CHANGES, IDENTITY};
 
 use crate::function::Function;
+use crate::route::{Host, Route};
 use crate::subscription::Subscription;
 
 const TABLES: &str = "
@@ -68,6 +69,8 @@ pub struct Store(Connection);
 pub enum Spec {
     Function(Function),
     Subscription(Subscription),
+    Route(Box<Route>),
+    Host(Host),
 }
 
 /// Something that was declared.
@@ -115,6 +118,8 @@ impl Store {
             let name: Name = name.parse().map_err(wrong)?;
             let spec = match name.kind() {
                 "subscription" => serde_json::from_value(spec).map(Spec::Subscription),
+                "route" => serde_json::from_value(spec).map(Spec::Route),
+                "host" => serde_json::from_value(spec).map(Spec::Host),
                 _ => serde_json::from_value(spec).map(Spec::Function),
             };
             let spec = spec.map_err(|p| format!("the stored {name} is wrong: {p}"))?;

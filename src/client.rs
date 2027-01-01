@@ -18,12 +18,21 @@ const BETWEEN: Duration = Duration::from_millis(200);
 /// One thing of a file, or of the command line.
 #[derive(Debug, PartialEq)]
 pub struct Document {
-    /// `function` or `subscription`, as in paths and names.
+    /// Such as `function`, as in paths and names.
     pub kind: &'static str,
+    /// Empty for a host, which is the installation's.
     pub tenant: String,
     pub name: String,
     pub spec: Value,
 }
+
+/// What can be declared, in the order in which one needs the other, each as in a file and in paths.
+pub const KINDS: [(&str, &str); 4] = [
+    ("Function", "function"),
+    ("Host", "host"),
+    ("Subscription", "subscription"),
+    ("Route", "route"),
+];
 
 /// Reads YAML documents.
 pub fn documents(text: &str) -> Result<Vec<Document>, String> {
@@ -41,15 +50,17 @@ fn document(mut fields: Map<String, Value>) -> Result<Document, String> {
         Some(Value::String(text)) => Ok(text),
         Some(_) => Err(format!("`{field}` is not text")),
     };
-    let kind = match text("kind")?.as_str() {
-        "Function" => "function",
-        "Subscription" => "subscription",
-        other => return Err(format!("there is no kind `{other}`")),
-    };
+    let written = text("kind")?;
+    let kind = KINDS.iter().find(|(known, _)| *known == written);
+    let (_, kind) = *kind.ok_or_else(|| format!("there is no kind `{written}`"))?;
+    let (mut tenant, name) = (text("tenant")?, text("name")?);
+    if kind == "host" {
+        fields.insert("tenant".into(), std::mem::take(&mut tenant).into());
+    }
     Ok(Document {
         kind,
-        tenant: text("tenant")?,
-        name: text("name")?,
+        tenant,
+        name,
         spec: Value::Object(fields),
     })
 }
@@ -99,8 +110,8 @@ impl Client {
             known.map_err(|problem| format!("{}: {problem}", shown(one)))?;
         }
         let documents = &documents;
-        // A subscription needs its function, wherever in the file it is.
-        for kind in ["function", "subscription"] {
+        // One can need another, wherever in the file it is.
+        for (_, kind) in KINDS {
             for one in documents.iter().filter(|one| one.kind == kind) {
                 self.ask(Method::PUT, one).await?;
             }
@@ -303,7 +314,7 @@ impl Client {
 
     /// Prints a line for each thing of one kind in a tenant.
     pub async fn list(&self, kind: &str, tenant: &str) -> Result<(), String> {
-        let mut next = Some(format!("/v1/tenants/{tenant}/{kind}"));
+        let mut next = Some(things(kind, tenant));
         while let Some(path) = next {
             let Answer {
                 status,
@@ -341,7 +352,14 @@ fn span(seconds: u64) -> String {
 }
 
 fn path(kind: &str, tenant: &str, name: &str) -> String {
-    format!("/v1/tenants/{tenant}/{kind}/{name}")
+    format!("{}/{name}", things(kind, tenant))
+}
+
+fn things(kind: &str, tenant: &str) -> String {
+    match kind {
+        "host" => "/v1/host".into(),
+        _ => format!("/v1/tenants/{tenant}/{kind}"),
+    }
 }
 
 fn shown(one: &Document) -> String {

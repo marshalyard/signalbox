@@ -8,6 +8,7 @@ pub mod health;
 pub mod logs;
 pub mod metrics;
 mod push;
+pub mod route;
 pub mod server;
 pub mod state;
 pub mod store;
