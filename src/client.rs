@@ -27,11 +27,12 @@ pub struct Document {
 }
 
 /// What can be declared, in the order in which one needs the other, each as in a file and in paths.
-pub const KINDS: [(&str, &str); 4] = [
+pub const KINDS: [(&str, &str); 5] = [
     ("Function", "function"),
     ("Host", "host"),
     ("Subscription", "subscription"),
     ("Route", "route"),
+    ("Api", "api"),
 ];
 
 /// Reads YAML documents.
@@ -106,6 +107,7 @@ impl Client {
     /// looked up there first, so that nothing is declared if that fails. A file is found from `folder`.
     pub async fn apply(&self, mut documents: Vec<Document>, folder: &Path) -> Result<bool, String> {
         for one in &mut documents {
+            document_of(one, folder).map_err(|problem| format!("{}: {problem}", shown(one)))?;
             let known = self.code(one, folder).await;
             known.map_err(|problem| format!("{}: {problem}", shown(one)))?;
         }
@@ -334,6 +336,19 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// Puts the document of an API in the place of its file's name, which means nothing elsewhere.
+fn document_of(one: &mut Document, folder: &Path) -> Result<(), String> {
+    let Some(file) = one.spec["spec"].as_str().filter(|_| one.kind == "api") else {
+        return Ok(());
+    };
+    let path = folder.join(file);
+    let text = std::fs::read_to_string(&path);
+    one.spec["spec"] = text
+        .map_err(|problem| format!("spec: {}: {problem}", path.display()))?
+        .into();
+    Ok(())
 }
 
 fn row([name, health, span, version, reason]: [&str; 5]) -> String {

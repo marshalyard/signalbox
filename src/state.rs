@@ -20,7 +20,7 @@ use telegraph::tenant::{check_name, DEFAULT};
 use crate::function::Function;
 use crate::health::{said, Watch};
 use crate::metrics::Counts;
-use crate::route::{Host, Route};
+use crate::route::{Api, Host, Route};
 use crate::store::{Reported, Spec, Store, Thing};
 use crate::subscription::Subscription;
 use crate::usage::accepted;
@@ -32,9 +32,12 @@ const GATEHOUSE: &str = "gatehouse";
 const FUNCTION: &str = "function";
 const SUBSCRIPTION: &str = "subscription";
 const ROUTE: &str = "route";
+const API: &str = "api";
 const HOST: &str = "host";
 /// In the order in which a tenant loses them, so that nothing leads to what has gone.
-const KINDS: [&str; 4] = [ROUTE, HOST, SUBSCRIPTION, FUNCTION];
+const KINDS: [&str; 5] = [ROUTE, API, HOST, SUBSCRIPTION, FUNCTION];
+/// The most bytes of what a component is told of one thing, which telegraph has to be able to send.
+const LARGEST_ITEM: usize = 1_000_000;
 /// The most things, and the most changes, that are given at once.
 const THINGS: usize = 1000;
 const CHANGES: usize = 100;
@@ -88,7 +91,8 @@ fn wrong(problem: impl AsRef<str>) -> Reply {
 fn owner(kind: &str) -> (&'static str, &'static str) {
     match kind {
         SUBSCRIPTION => ("pointsman", "Subscription"),
-        ROUTE => (GATEHOUSE, "Route"),
+        // An API is many routes.
+        ROUTE | API => (GATEHOUSE, "Route"),
         HOST => (GATEHOUSE, "Host"),
         _ => ("roundhouse", "Function"),
     }
@@ -113,15 +117,6 @@ fn tenant_of<'a>(name: &'a Name, thing: &'a Thing) -> &'a str {
     match &thing.spec {
         Spec::Host(host) => &host.tenant,
         _ => name.tenant(),
-    }
-}
-
-/// The functions of its tenant that have to be there first.
-fn needs(spec: &Spec) -> Vec<&str> {
-    match spec {
-        Spec::Subscription(spec) => vec![&spec.to],
-        Spec::Route(spec) => spec.functions(),
-        Spec::Function(_) | Spec::Host(_) => Vec::new(),
     }
 }
 
@@ -237,20 +232,20 @@ impl State {
         match spec {
             Spec::Function(spec) => spec.item(&self.registry, tenant),
             Spec::Subscription(spec) => spec.item(&self.url(tenant, &spec.to)),
+            Spec::Api(spec) => spec.item(),
             Spec::Route(_) | Spec::Host(_) => json!(spec),
         }
     }
 
-    /// Whether what a component holds leads to this function already.
-    fn leads_to(&self, held: &Value, tenant: &str, function: &str) -> bool {
-        held["url"] == self.url(tenant, function)
-            || held["to"] == function
-            || held["access"]["authorizer"]["function"] == function
-    }
-
-    /// A function that is needed for this, and that roundhouse does not have yet. One that the
-    /// component uses already, by what it holds, is there.
-    fn lacks<'a>(&self, all: &All, tenant: &str, spec: &'a Spec, held: &Value) -> Option<&'a str> {
+    /// A function that is needed for this, and that roundhouse does not have yet. Those that the
+    /// component uses already are there.
+    fn lacks<'a>(
+        &self,
+        all: &All,
+        tenant: &str,
+        spec: &'a Spec,
+        used: &[String],
+    ) -> Option<&'a str> {
         let is_there = |own: &str| {
             let Ok(name) = function(tenant, own) else {
                 return false;
@@ -265,20 +260,20 @@ impl State {
                     && reason(&last.working, &id).is_none()
             })
         };
-        let mut needs = needs(spec).into_iter();
-        needs.find(|own| !self.leads_to(held, tenant, own) && !is_there(own))
+        let mut needs = spec.functions().into_iter();
+        needs.find(|own| !used.iter().any(|used| used == own) && !is_there(own))
     }
 
     /// Tells components of the things that were held back and need not be any more.
     fn release(&self, all: &mut All) -> Result<(), String> {
         let waiting = all.things.iter().filter_map(|(name, thing)| {
-            if thing.draining || needs(&thing.spec).is_empty() {
+            if thing.draining || thing.spec.functions().is_empty() {
                 return None;
             }
             let item = self.wanted(name.tenant(), &thing.spec);
             let goes = item != thing.item
                 && self
-                    .lacks(all, name.tenant(), &thing.spec, &thing.item)
+                    .lacks(all, name.tenant(), &thing.spec, &thing.uses)
                     .is_none();
             goes.then(|| (name.clone(), item))
         });
@@ -343,10 +338,17 @@ impl State {
                 }
                 Spec::Route(Box::new(spec))
             }
+            API => {
+                let spec = Api::read(fields).map_err(wrong)?;
+                if spec.is_open() {
+                    self.allowed(caller, "gatehouse:OpenRoute", &name)?;
+                }
+                Spec::Api(Box::new(spec))
+            }
             HOST => Spec::Host(Host::read(own, fields).map_err(wrong)?),
             _ => Spec::Function(Function::read(fields).map_err(wrong)?),
         };
-        for target in needs(&spec) {
+        for target in spec.functions() {
             // Or one could have a function called that they may not call.
             self.allowed(
                 caller,
@@ -370,7 +372,8 @@ impl State {
         let is_new = there.is_none();
         if there.is_none_or(|thing| thing.spec != spec) {
             let held = before.map_or(Value::Null, |thing| thing.item.clone());
-            for to in needs(&spec) {
+            let used = before.map_or(Vec::new(), |thing| thing.uses.clone());
+            for to in spec.functions() {
                 let target = all.things.get(&function(tenant, to)?);
                 if target.is_none_or(|thing| thing.draining) {
                     let problem = format!("there is no function `{to}` in tenant `{tenant}`");
@@ -380,8 +383,12 @@ impl State {
             if let Some(before) = before.filter(|before| tenant_of(&name, before) != tenant) {
                 self.unused(&all, &name, before)?;
             }
-            let item = match self.lacks(&all, tenant, &spec, &held) {
-                None => self.wanted(tenant, &spec),
+            let wanted = self.wanted(tenant, &spec);
+            if wanted.to_string().len() > LARGEST_ITEM {
+                return Err(wrong("it is too large to be sent on"));
+            }
+            let item = match self.lacks(&all, tenant, &spec, &used) {
+                None => wanted,
                 // Its component keeps what it has until then.
                 Some(_) => held,
             };
@@ -454,12 +461,11 @@ impl State {
             }
             match (&thing.spec, &by.spec) {
                 (Spec::Function(_), spec) => {
-                    needs(spec).contains(&own)
-                        || !needs(spec).is_empty() && self.leads_to(&by.item, tenant, own)
+                    spec.functions().contains(&own) || by.uses.iter().any(|used| used == own)
                 }
-                (Spec::Host(_), Spec::Route(route)) => {
+                (Spec::Host(_), spec) => {
                     let held = by.item["host"].as_str();
-                    route.is_on(own) || held.is_some_and(|held| held.eq_ignore_ascii_case(own))
+                    spec.is_on(own) || held.is_some_and(|held| held.eq_ignore_ascii_case(own))
                 }
                 _ => false,
             }
@@ -507,7 +513,11 @@ impl State {
         let some: Vec<&Name> = names.by_ref().take(THINGS).collect();
         let last = some.last().map(|name| own_name(name));
         let more = names.next().and(last).map(String::from);
-        let shown = some.iter().filter_map(|name| self.show(&all, name));
+        let shown = some.iter().filter_map(|name| {
+            let mut shown = self.show(&all, name)?;
+            shown["spec"] = all.things.get(name)?.spec.brief();
+            Some(shown)
+        });
         Ok((shown.collect(), more))
     }
 
@@ -621,10 +631,10 @@ impl State {
 
     /// What became of a thing.
     fn status(&self, all: &All, name: &Name, thing: &Thing) -> Value {
-        if !thing.draining && !needs(&thing.spec).is_empty() {
+        if !thing.draining && !thing.spec.functions().is_empty() {
             let tenant = name.tenant();
             if thing.item != self.wanted(tenant, &thing.spec) {
-                let lacks = self.lacks(all, tenant, &thing.spec, &thing.item);
+                let lacks = self.lacks(all, tenant, &thing.spec, &thing.uses);
                 let why = lacks.map(|function| format!("waits for function/{function}"));
                 let why = why.unwrap_or_else(|| "is about to be sent".into());
                 return json!({"state": "pending", "reason": why});

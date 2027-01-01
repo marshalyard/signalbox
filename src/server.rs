@@ -26,6 +26,8 @@ use crate::store::DAYS;
 /// Further connections wait to be accepted.
 const MAX_CONNECTIONS: usize = 128;
 const MAX_BODY: usize = 256 * 1024;
+/// The document of an API is text in JSON, where it can be twice as long.
+const MAX_API: usize = 1024 * 1024 + 64 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_DAYS: u32 = 7;
 
@@ -147,7 +149,11 @@ async fn checked(shared: &Arc<Shared>, request: Request<Incoming>) -> Result<Ans
         let body = read(body, MAX_REPORT, BODY_TIMEOUT).await?;
         return Ok(feed.report(&body).map(Either::Left));
     }
-    let body = read(body, MAX_BODY, BODY_TIMEOUT).await?;
+    let most = match target(path) {
+        Some(Target::Thing { kind: "api", .. }) => MAX_API,
+        _ => MAX_BODY,
+    };
+    let body = read(body, most, BODY_TIMEOUT).await?;
     let state = shared.state.clone();
     // Writing to the disk takes a while. It is not cut off if the caller leaves.
     let work = tokio::task::spawn_blocking(move || perform(&state, &caller, &head, &body));
@@ -226,10 +232,10 @@ fn target(path: &str) -> Option<Target<'_>> {
             tenant: "",
             name,
         },
-        ["tenants", tenant, kind @ ("function" | "subscription" | "route")] => {
+        ["tenants", tenant, kind @ ("function" | "subscription" | "route" | "api")] => {
             Target::Things { kind, tenant }
         }
-        ["tenants", tenant, kind @ ("function" | "subscription" | "route"), name] => {
+        ["tenants", tenant, kind @ ("function" | "subscription" | "route" | "api"), name] => {
             Target::Thing { kind, tenant, name }
         }
         ["tenants", tenant, "changes"] => Target::Changes { tenant },

@@ -545,7 +545,7 @@ async fn what_signalbox_says_goes_to_logbook() {
 #[tokio::test(flavor = "multi_thread")]
 async fn yard_applies_routes_and_hosts() {
     let yard = Yard::new().await;
-    let (_roundhouse, _gatehouse) = (yard.roundhouse().await, yard.gatehouse().await);
+    let (_roundhouse, gatehouse) = (yard.roundhouse().await, yard.gatehouse().await);
     let file = yard.folder.path().join("file.yaml");
     let file = file.to_str().unwrap();
     let ask = async |who: &str, args: &[&str]| {
@@ -567,6 +567,29 @@ async fn yard_applies_routes_and_hosts() {
     std::fs::write(file, text).unwrap();
     let applied = ask(DEV, &["apply", "-f", file]).await;
     assert_eq!(applied.matches("live").count(), 2, "{applied}");
+    // The document is a file next to the one that names it.
+    let api = "kind: Api\ntenant: shop\nname: items\nhost: shop.example\npath: /api\nspec: ./items.yaml\n";
+    std::fs::write(file, api).unwrap();
+    let apply = ["apply", "-f", file];
+    let missing = ask_as(&yard, DEV, &yard.address, "http://127.0.0.1:1", &apply).await;
+    let missing = said(&missing, 1);
+    assert!(missing.contains("items.yaml"), "{missing}");
+    let document = "openapi: 3.1.0\npaths:\n  /items:\n    get:\n      operationId: list\n      \
+                    x-marshalyard: { function: resize, access: stationmaster }\n";
+    std::fs::write(yard.folder.path().join("items.yaml"), document).unwrap();
+    let applied = ask(DEV, &["apply", "-f", file]).await;
+    assert_eq!(
+        applied.split_whitespace().collect::<Vec<_>>(),
+        ["api/items", "live"]
+    );
+    let held = gatehouse.functions()["gatehouse:shop:api/items"].clone();
+    assert!(
+        held["spec"].as_str().unwrap().contains("operationId"),
+        "{held}"
+    );
+    let gone = ask(DEV, &["delete", "api/items", "--tenant", "shop"]).await;
+    assert!(gone.ends_with("deleted\n"), "{gone}");
+
     let listed = ask(OPS, &["get", "host"]).await;
     assert!(listed.starts_with("host/shop.example "), "{listed}");
     let gone = ask(DEV, &["delete", "route/web", "--tenant", "shop"]).await;

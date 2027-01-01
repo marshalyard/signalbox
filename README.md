@@ -4,8 +4,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 
 You tell signalbox what should exist, and it keeps the components matching that. `yard` is its command.
 
-> **Status: being built.** Functions, subscriptions and routes work: `yard` pushes the code, what you declare here runs
-> on roundhouse, pointsman sends it the events that match, and gatehouse the requests. `yard status` shows how the components are, `yard usage` what a tenant used, and `yard logs` what its functions printed. APIs from OpenAPI documents, destinations outside and quotas are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
+> **Status: being built.** Functions, subscriptions, routes and APIs work: `yard` pushes the code, what you declare here runs
+> on roundhouse, pointsman sends it the events that match, and gatehouse the requests. `yard status` shows how the components are, `yard usage` what a tenant used, and `yard logs` what its functions printed. Destinations outside and quotas are missing. The [design](https://marshalyard.github.io/docs/design/signalbox.html)
 > covers the whole.
 
 ## Set it up
@@ -165,6 +165,25 @@ admins have. Change the password too, as someone may have read it.
 
 With `logbook:` in the config, what signalbox itself says on standard error goes there too, about
 `stationmaster::component/signalbox`.
+## APIs
+
+An API is many routes at once, from an OpenAPI 3.1 document that says for each operation which function it calls, as
+[gatehouse](https://github.com/marshalyard/gatehouse#from-an-openapi-document) explains:
+
+```yaml
+kind: Api
+tenant: shop
+name: catalog
+host: shop.example
+path: /catalog                                # in front of the document's paths
+spec: ./catalog.yaml                          # next to this file; `yard` sends what is in it
+publish: /openapi.json                        # gives the document to anyone; leave it out if not wanted
+```
+
+- **It is right or wrong as a whole,** and a version that gatehouse refuses leaves the one before as it was.
+- **It waits for its functions and takes the same permissions as a route,** for all of its operations together:
+  `gatehouse:OpenRoute` as soon as one is not `access: stationmaster`, or with `publish`.
+- **Lists and the record of changes** show only how long a document is. `yard get api/<name>` shows all of it.
 
 ## Limits for now
 
@@ -174,16 +193,16 @@ Let only people whom you trust create functions:
 
 ## A deleted tenant
 
-When stationmaster says that a tenant was deleted, signalbox removes its routes and hosts, its subscriptions, then its
+When stationmaster says that a tenant was deleted, signalbox removes its routes, APIs and hosts, its subscriptions, then its
 functions, and then what was counted of it. It refuses to create anything in that tenant from then on. The record of who changed what stays.
 
 ## API
 
-As the [conventions](https://marshalyard.github.io/docs/architecture/api.html) say: `function`, `subscription` and `route` in a
-tenant, `host` for operators, `changes` and `usage?days=` of a tenant, and `component` for operators, whose `status.health` holds `state`, `reason`, `version`
+As the [conventions](https://marshalyard.github.io/docs/architecture/api.html) say: `function`, `subscription`, `route` and `api`
+in a tenant, `host` for operators, `changes` and `usage?days=` of a tenant, and `component` for operators, whose `status.health` holds `state`, `reason`, `version`
 and `for_seconds`. `DELETE` answers `202`, and what is deleted is `draining`
 until its component has let go of it: roundhouse of a function, pointsman of a subscription, gatehouse of a
-route or a host.
+route, an API or a host.
 
 | State | Meaning |
 |---|---|

@@ -1,7 +1,11 @@
-//! What a route and a host are declared as. gatehouse gets both as they are.
+//! What a route, an API and a host are declared as. gatehouse gets a route and a host as they are, and of an API
+//! what was read in its document.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+use telegraph::openapi::{operations, parse, LARGEST};
 use telegraph::tenant::check_name;
 
 /// The fields that a person writes. gatehouse says what is wrong in those that only it uses.
@@ -105,4 +109,129 @@ impl Host {
         check_name(&host.tenant).map_err(|problem| format!("tenant: {problem}"))?;
         Ok(host)
     }
+}
+
+/// Many routes, from an OpenAPI document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Api {
+    host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<Value>,
+    /// The document itself, as it was written.
+    spec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publish: Option<Value>,
+    #[serde(skip)]
+    read: Read,
+}
+
+/// What matters here of a document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Read {
+    functions: BTreeSet<String>,
+    is_open: bool,
+    /// The document as JSON, for gatehouse.
+    json: String,
+}
+
+impl Read {
+    fn new(text: &str) -> Result<Self, String> {
+        let document = parse(text)?;
+        let json = document.to_string();
+        if json.len() > LARGEST {
+            return Err("is larger than 512 KiB as JSON".into());
+        }
+        // gatehouse must find in it what was found here.
+        if parse(&json).as_ref() != Ok(&document) {
+            return Err("has a control character, which cannot be passed on".into());
+        }
+        let (mut functions, mut is_open) = (BTreeSet::new(), false);
+        for operation in operations(&document) {
+            let at = |problem: String| {
+                let (path, method) = (operation.path, operation.method);
+                format!("paths.{path}.{method}.x-marshalyard.{problem}")
+            };
+            let says = &operation.extension;
+            let function = says.get("function").and_then(Value::as_str);
+            let function = function.ok_or_else(|| at("function: has to name one".into()))?;
+            check_name(function).map_err(|problem| at(format!("function: {problem}")))?;
+            functions.insert(function.to_string());
+            match access(says.get("access").unwrap_or(&Value::Null)).map_err(at)? {
+                Access::Stationmaster => {}
+                Access::Open => is_open = true,
+                Access::Authorizer(function) => {
+                    is_open = true;
+                    functions.insert(function.to_string());
+                }
+            }
+        }
+        Ok(Self {
+            functions,
+            is_open,
+            json,
+        })
+    }
+}
+
+impl Api {
+    /// Reads and checks what someone sent. gatehouse has the last word, and may still refuse it.
+    pub fn read(fields: &[u8]) -> Result<Self, String> {
+        let mut api: Self =
+            serde_json::from_slice(fields).map_err(|problem| problem.to_string())?;
+        api.read = Read::new(&api.spec).map_err(|problem| format!("spec: {problem}"))?;
+        Ok(api)
+    }
+
+    /// One that was stored. A later version may not read its document any more, and then leaves it to
+    /// gatehouse.
+    pub fn stored(fields: Value) -> serde_json::Result<Self> {
+        let mut api: Self = serde_json::from_value(fields)?;
+        api.read = Read::new(&api.spec).unwrap_or_else(|_| Read {
+            json: api.spec.clone(),
+            is_open: true,
+            functions: BTreeSet::new(),
+        });
+        Ok(api)
+    }
+
+    /// The functions that it has called.
+    pub fn functions(&self) -> Vec<&str> {
+        self.read.functions.iter().map(String::as_str).collect()
+    }
+
+    /// Whether others than those whom policies allow can reach something of it. Its document counts.
+    pub fn is_open(&self) -> bool {
+        self.read.is_open || self.publish.is_some()
+    }
+
+    pub fn is_on(&self, host: &str) -> bool {
+        self.host.eq_ignore_ascii_case(host)
+    }
+
+    /// What gatehouse is told.
+    pub fn item(&self) -> Value {
+        let mut item = json!(self);
+        item["spec"] = self.read.json.as_str().into();
+        item
+    }
+
+    /// Without the document, for where many are shown.
+    pub fn brief(&self) -> Value {
+        let mut brief = json!(self);
+        brief["spec"] = format!("({} bytes)", self.spec.len()).into();
+        brief
+    }
+}
+
+/// The functions that what gatehouse holds of an API or a route has called.
+pub fn held(item: &Value) -> Vec<String> {
+    let functions = match item.get("spec").is_some() {
+        true => Api::stored(item.clone()).map(|api| api.read.functions.into_iter().collect()),
+        false => serde_json::from_value(item.clone()).map(|route: Route| {
+            let functions = route.functions().into_iter();
+            functions.map(String::from).collect()
+        }),
+    };
+    functions.unwrap_or_default()
 }

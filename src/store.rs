@@ -12,7 +12,7 @@ pub use telegraph::store::Change;
 use telegraph::store::{self, CHANGES, IDENTITY};
 
 use crate::function::Function;
-use crate::route::{Host, Route};
+use crate::route::{self, Api, Host, Route};
 use crate::subscription::Subscription;
 
 const TABLES: &str = "
@@ -70,7 +70,49 @@ pub enum Spec {
     Function(Function),
     Subscription(Subscription),
     Route(Box<Route>),
+    Api(Box<Api>),
     Host(Host),
+}
+
+impl Spec {
+    /// The functions of its tenant that have to be there first.
+    pub fn functions(&self) -> Vec<&str> {
+        match self {
+            Self::Subscription(spec) => vec![&spec.to],
+            Self::Route(spec) => spec.functions(),
+            Self::Api(spec) => spec.functions(),
+            Self::Function(_) | Self::Host(_) => Vec::new(),
+        }
+    }
+
+    pub fn is_on(&self, host: &str) -> bool {
+        match self {
+            Self::Route(spec) => spec.is_on(host),
+            Self::Api(spec) => spec.is_on(host),
+            _ => false,
+        }
+    }
+
+    /// As it is shown where there are many.
+    pub fn brief(&self) -> Value {
+        match self {
+            Self::Api(spec) => spec.brief(),
+            _ => serde_json::json!(self),
+        }
+    }
+}
+
+/// The functions that a component has called by what it holds of this.
+fn uses(spec: &Spec, item: &Value) -> Vec<String> {
+    match spec {
+        Spec::Subscription(_) => {
+            let url = item["url"].as_str();
+            let function = url.and_then(|url| url.rsplit('/').next());
+            function.map(String::from).into_iter().collect()
+        }
+        Spec::Route(_) | Spec::Api(_) => route::held(item),
+        Spec::Function(_) | Spec::Host(_) => Vec::new(),
+    }
 }
 
 /// Something that was declared.
@@ -79,6 +121,8 @@ pub struct Thing {
     pub spec: Spec,
     /// What its component is told. Null while it is held back.
     pub item: Value,
+    /// The functions that are called by that, which are others than it names now while it is held back.
+    pub uses: Vec<String>,
     /// Of its last change.
     pub revision: u64,
     pub draining: bool,
@@ -119,11 +163,13 @@ impl Store {
             let spec = match name.kind() {
                 "subscription" => serde_json::from_value(spec).map(Spec::Subscription),
                 "route" => serde_json::from_value(spec).map(Spec::Route),
+                "api" => Api::stored(spec).map(|api| Spec::Api(Box::new(api))),
                 "host" => serde_json::from_value(spec).map(Spec::Host),
                 _ => serde_json::from_value(spec).map(Spec::Function),
             };
             let spec = spec.map_err(|p| format!("the stored {name} is wrong: {p}"))?;
             let thing = Thing {
+                uses: uses(&spec, &item),
                 spec,
                 item,
                 revision,
@@ -143,10 +189,9 @@ impl Store {
         before: Option<&Thing>,
         after: Option<(Spec, Value)>,
     ) -> Result<Thing, String> {
-        let shown = |spec: &Spec| serde_json::json!(spec);
         // One that drains was deleted for whoever asks.
-        let was = before.filter(|b| !b.draining).map(|b| shown(&b.spec));
-        let is = after.as_ref().map(|(spec, _)| shown(spec));
+        let was = before.filter(|b| !b.draining).map(|b| b.spec.brief());
+        let is = after.as_ref().map(|(spec, _)| spec.brief());
         let change = self.0.transaction().map_err(text)?;
         let revision =
             store::record(&change, who, name, was.as_ref(), is.as_ref()).map_err(text)?;
@@ -155,11 +200,19 @@ impl Store {
         let (spec, item) = after.or_else(kept).ok_or("there is nothing to delete")?;
         // As text, or SQLite would take a `null` for no value at all.
         let text_of = item.to_string();
-        let columns = params![name.as_str(), shown(&spec), text_of, revision, draining];
+        let columns = params![
+            name.as_str(),
+            serde_json::json!(spec),
+            text_of,
+            revision,
+            draining
+        ];
         let put = "INSERT OR REPLACE INTO things VALUES (?1, ?2, ?3, ?4, ?5)";
         change.execute(put, columns).map_err(text)?;
         change.commit().map_err(text)?;
+        let same = before.filter(|before| before.item == item);
         Ok(Thing {
+            uses: same.map_or_else(|| uses(&spec, &item), |before| before.uses.clone()),
             spec,
             item,
             revision,

@@ -21,10 +21,10 @@ const USAGE: &str = "usage:
   yard usage [--tenant <tenant>] [--since <days>d]
   yard --version | --help
 
-A <kind> is function, subscription, route or host. Hosts belong to no tenant and are for operators.
+A <kind> is function, subscription, route, api or host. Hosts belong to no tenant and are for operators.
 
 `code` in a file can name a file, as ./resize.wasm, or a tag, as resize:v1. It is pushed to goodshed, or
-looked up there, before the function is declared.
+looked up there, before the function is declared. `spec` of an Api names the file of its OpenAPI document.
 
 SIGNALBOX_URL is where signalbox is, GOODSHED_URL where goodshed is, STATIONMASTER_ACCOUNT who you are, and
 STATIONMASTER_KEY the file with your key. `yard logs` asks logbook, at LOGBOOK_URL. A <time> is such as 10m,
