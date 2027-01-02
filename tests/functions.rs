@@ -51,6 +51,33 @@ async fn a_function_goes_live_changes_and_is_deleted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_function_can_be_a_container() {
+    let yard = Yard::new().await;
+    let roundhouse = yard.roundhouse().await;
+    let container = json!({"port": 3000, "per_instance": 10, "start_timeout": "20s",
+        "max_waiting": 5, "idle_after": "1m", "command": ["serve", "--fast"]});
+    let allowed = json!(["https://api.example.com"]);
+    let fields = json!({"runtime": "container", "code": format!("resize@{DIGEST}"),
+        "allow_http": allowed, "container": container});
+    let put = yard.send(DEV, "PUT", RESIZE, &fields.to_string()).await;
+    assert_eq!(put.status, 201, "{}", put.text);
+    assert_eq!(put.json()["spec"]["container"], container);
+    yard.until(RESIZE, "live").await;
+    let address = format!("goodshed:8070/shop/resize@{DIGEST}");
+    let expected = json!({"runtime": "container", "component": address, "allow_http": allowed,
+        "container": container});
+    assert_eq!(roundhouse.functions()[NAME], expected);
+
+    // roundhouse has a default for each.
+    let fields = json!({"runtime": "container", "code": format!("resize@{DIGEST}")});
+    let put = yard.send(DEV, "PUT", RESIZE, &fields.to_string()).await;
+    assert_eq!(put.status, 200, "{}", put.text);
+    yard.until(RESIZE, "live").await;
+    let expected = json!({"runtime": "container", "component": address});
+    assert_eq!(roundhouse.functions()[NAME], expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_roundhouse_says_of_one_holds_up_no_other() {
     let yard = Yard::new().await;
     let roundhouse = yard.roundhouse().await;
@@ -241,6 +268,7 @@ async fn what_is_wrong_is_refused_with_a_reason() {
         all.as_object_mut().unwrap().extend(fields);
         all.to_string()
     };
+    let image = |container: Value| json!({"runtime": "container", "container": container});
     for (more, reason) in [
         (json!({"cod": "x"}), "unknown field `cod`"),
         (json!({"runtime": "python"}), "unknown variant `python`"),
@@ -276,6 +304,39 @@ async fn what_is_wrong_is_refused_with_a_reason() {
         (
             json!({"allow_http": ["https://${KEY}.example"]}),
             "only be used in env",
+        ),
+        (json!({"container": {}}), "only for `runtime: container`"),
+        (image(json!({"user": "root"})), "unknown field `user`"),
+        (image(json!({"volumes": ["/"]})), "unknown field `volumes`"),
+        (
+            image(json!({"port": 0})),
+            "container.port: must be at least 1",
+        ),
+        (image(json!({"port": 99999})), "99999"),
+        (
+            image(json!({"per_instance": 0})),
+            "container.per_instance: ",
+        ),
+        (image(json!({"max_waiting": 0})), "container.max_waiting: "),
+        (
+            image(json!({"idle_after": "0s"})),
+            "container.idle_after: must be longer",
+        ),
+        (
+            image(json!({"start_timeout": "x"})),
+            "container.start_timeout: ",
+        ),
+        (
+            json!({"runtime": "container", "memory": "8MiB"}),
+            "at least 16MiB for a container",
+        ),
+        (
+            json!({"runtime": "container", "env": {"PORT": "1"}}),
+            "`PORT` is set from `container.port`",
+        ),
+        (
+            json!({"runtime": "container", "env": {"a-b": "1"}}),
+            "only have letters, digits and `_`",
         ),
     ] {
         let answer = yard.send(DEV, "PUT", RESIZE, &with(more.clone())).await;

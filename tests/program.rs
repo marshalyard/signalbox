@@ -300,6 +300,18 @@ async fn nothing_is_declared_if_its_code_cannot_be_pushed() {
     let wrong = said(&output, 1);
     assert!(wrong.contains("missing.wasm"), "{wrong}");
 
+    // It would be stored as WebAssembly.
+    let image = declare(&yard, "./resize.tar");
+    let text = std::fs::read_to_string(&image).unwrap();
+    std::fs::write(&image, text.replace("runtime: wasm", "runtime: container")).unwrap();
+    let output = ask_with(&yard, &yard.address, &goodshed, &["apply", "-f", &image]).await;
+    let wrong = said(&output, 1);
+    assert!(
+        wrong.contains("`docker push`") && wrong.contains("resize:v1"),
+        "{wrong}"
+    );
+    assert_eq!(registry.stored().uploads, 0);
+
     registry.stored().refuses = true;
     let file = declare(&yard, "build/resize.wasm");
     let output = ask_with(&yard, &yard.address, &goodshed, &["apply", "-f", &file]).await;

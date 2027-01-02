@@ -50,6 +50,19 @@ env: { API_KEY: "${API_KEY}" }
   `shop` it reads `TENANT_SHOP__API_KEY`, and in `my-shop` `TENANT_MY_SHOP__API_KEY`. So a tenant gets only what was
   set for it. A name cannot hold `__` or start with `_`. Any other value is stored as it is and shown to whoever may
   read the function, so do not write a secret here.
+- **A function can be a container,** if [roundhouse has a
+  turntable](https://github.com/marshalyard/roundhouse#functions-in-containers):
+
+  ```yaml
+  kind: Function
+  tenant: shop
+  name: api
+  runtime: container
+  code: api:v1                                # after `docker push localhost:8070/shop/api:v1`
+  allow_http: ["https://api.example.com"]     # all that it can call
+  container: { port: 8080 }                   # also per_instance, start_timeout, max_waiting, idle_after, command
+  ```
+
 - **After restoring a backup** run `signalbox restored <config.yaml>`. Components then change nothing until an operator
   sends `POST /v1/component/roundhouse/accept`.
 

@@ -9,6 +9,8 @@ use telegraph::tenant::check_name;
 
 /// The most memory a WebAssembly function can address.
 const MOST_MEMORY: u64 = 4 << 30;
+/// The least that a container can have.
+const LEAST_CONTAINER: u64 = 16 << 20;
 
 /// The fields that a person writes. What is left out gets roundhouse's default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,12 +28,59 @@ pub struct Function {
     memory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     concurrency: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    container: Option<Container>,
+}
+
+/// What only an image that answers HTTP has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Container {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    per_instance: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_waiting: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    command: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Runtime {
     Wasm,
+    Container,
+}
+
+impl Container {
+    fn check(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("port", self.port.map(u32::from)),
+            ("per_instance", self.per_instance),
+            ("max_waiting", self.max_waiting),
+        ] {
+            if value == Some(0) {
+                return Err(format!("container.{name}: must be at least 1"));
+            }
+        }
+        long("container.start_timeout", self.start_timeout.as_deref())?;
+        long("container.idle_after", self.idle_after.as_deref())
+    }
+}
+
+/// Checks a time, if there is one.
+fn long(name: &str, text: Option<&str>) -> Result<(), String> {
+    let Some(text) = text else { return Ok(()) };
+    let long = duration(text).map_err(|problem| format!("{name}: {problem}"))?;
+    if long.is_zero() {
+        return Err(format!("{name}: must be longer than zero"));
+    }
+    Ok(())
 }
 
 impl Function {
@@ -44,10 +93,26 @@ impl Function {
 
     fn check(&self) -> Result<(), String> {
         place(&self.code)?;
+        let is_container = self.runtime == Runtime::Container;
+        match &self.container {
+            Some(_) if !is_container => {
+                return Err("container: is only for `runtime: container`".into());
+            }
+            Some(container) => container.check()?,
+            None => {}
+        }
         for (name, value) in &self.env {
             let is_name = !name.is_empty() && !name.contains(['=', '\0']);
             if !is_name {
                 return Err(format!("env: `{name}` is not a name for a variable"));
+            }
+            let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+            if is_container && name == "PORT" {
+                return Err("env: `PORT` is set from `container.port`".into());
+            }
+            if is_container && !name.bytes().all(plain) {
+                let problem = "can only have letters, digits and `_` for a container";
+                return Err(format!("env: `{name}` {problem}"));
             }
             names_only(value).map_err(|problem| format!("env.{name}: {problem}"))?;
         }
@@ -55,16 +120,14 @@ impl Function {
         if self.allow_http.iter().any(|address| address.contains("${")) {
             return Err("allow_http: `${…}` can only be used in env".into());
         }
-        if let Some(text) = &self.timeout {
-            let long = duration(text).map_err(|problem| format!("timeout: {problem}"))?;
-            if long.is_zero() {
-                return Err("timeout: must be longer than zero".into());
-            }
-        }
+        long("timeout", self.timeout.as_deref())?;
         if let Some(text) = &self.memory {
             let most = size(text).map_err(|problem| format!("memory: {problem}"))?;
             if most > MOST_MEMORY {
                 return Err("memory: must be at most 4GiB".into());
+            }
+            if is_container && most < LEAST_CONTAINER {
+                return Err("memory: must be at least 16MiB for a container".into());
             }
         }
         if self.concurrency == Some(0) {

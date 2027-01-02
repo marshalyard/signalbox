@@ -155,6 +155,13 @@ impl Client {
         };
         let is_file = code.starts_with(['.', '/']) || code.ends_with(".wasm");
         let known = if is_file {
+            if one.spec["runtime"] == "container" {
+                return Err(format!(
+                    "{code}: push the image with `docker push`, and write its name and tag, \
+                     such as {}:v1",
+                    one.name
+                ));
+            }
             let path = folder.join(&code);
             let bytes =
                 std::fs::read(&path).map_err(|problem| format!("{}: {problem}", path.display()))?;
