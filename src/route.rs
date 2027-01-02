@@ -15,7 +15,11 @@ pub struct Route {
     pub host: String,
     path: String,
     /// A function of the same tenant.
-    to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
+    /// In place of `to`: pointsman gets each request as such an event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event: Option<Value>,
     access: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     methods: Option<Value>,
@@ -66,18 +70,30 @@ impl Route {
     /// Reads and checks what someone sent. gatehouse has the last word, and may still refuse it.
     pub fn read(fields: &[u8]) -> Result<Self, String> {
         let route: Self = serde_json::from_slice(fields).map_err(|problem| problem.to_string())?;
-        check_name(&route.to).map_err(|problem| format!("to: {problem}"))?;
+        match (&route.to, &route.event) {
+            (Some(to), None) => check_name(to).map_err(|problem| format!("to: {problem}"))?,
+            (None, Some(_)) => {
+                let kind = route.sends().filter(|kind| !kind.is_empty());
+                kind.ok_or("event.type: has to say the type of the event")?;
+            }
+            _ => return Err("needs either `to` or `event`".into()),
+        }
         access(&route.access)?;
         Ok(route)
     }
 
     /// The functions that it has called.
     pub fn functions(&self) -> Vec<&str> {
-        let mut all = vec![self.to.as_str()];
+        let mut all: Vec<&str> = self.to.iter().map(String::as_str).collect();
         if let Ok(Access::Authorizer(function)) = access(&self.access) {
             all.push(function);
         }
         all
+    }
+
+    /// The type of the events that it sends, if it does.
+    pub fn sends(&self) -> Option<&str> {
+        self.event.as_ref()?.get("type")?.as_str()
     }
 
     /// Whether others than those whom policies allow can reach its function.

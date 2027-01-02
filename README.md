@@ -94,12 +94,15 @@ to: orders-api                                # a function of the same tenant
 access: stationmaster                         # or public, function, or an authorizer
 ```
 
+- **For a webhook,** write `event: { type: order.received }` in place of `to`. The client gets `202` at once, and
+  [subscriptions](#subscriptions) get the event. Nothing checks that there is one: without, the client gets `502`.
 - **The other fields** are those of [gatehouse](https://github.com/marshalyard/gatehouse#use), which also says what is
   wrong with them. A route that it refuses stays as it was, and nothing else waits for that.
 - **gatehouse hears of a route once roundhouse has its functions,** the authorizer included. They and the host cannot be
   deleted before the route.
 - **Making one takes** `gatehouse:PutRoute` on it and `roundhouse:CallFunction` on each of its functions, and
-  `gatehouse:OpenRoute` unless `access` is `stationmaster`. A host takes `gatehouse:PutHost`.
+  `gatehouse:OpenRoute` unless `access` is `stationmaster`. With `event` it takes `pointsman:SendEvent` for events of
+  this type from `/gatehouse/<tenant>/<route>`. A host takes `gatehouse:PutHost`.
 
 ## Health
 

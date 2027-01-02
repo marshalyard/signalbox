@@ -294,11 +294,22 @@ impl State {
     }
 
     fn allowed(&self, caller: &Name, action: &str, resource: &Name) -> Result<(), Reply> {
+        self.allowed_with(caller, action, resource, &[])
+    }
+
+    /// The same, with what conditions of a policy can look at.
+    fn allowed_with(
+        &self,
+        caller: &Name,
+        action: &str,
+        resource: &Name,
+        facts: &[(&str, &str)],
+    ) -> Result<(), Reply> {
         let ask = Ask {
             caller,
             action,
             resource,
-            facts: &[],
+            facts,
         };
         self.guard.allow(&ask, None)
     }
@@ -335,6 +346,15 @@ impl State {
                 let spec = Route::read(fields).map_err(wrong)?;
                 if spec.is_open() {
                     self.allowed(caller, "gatehouse:OpenRoute", &name)?;
+                }
+                if let Some(kind) = spec.sends() {
+                    // Or one could have an event sent that they may not send. pointsman is asked with the
+                    // same source, which gatehouse writes.
+                    let source = format!("/gatehouse/{tenant}/{own}");
+                    let facts = [("event.type", kind), ("event.source", source.as_str())];
+                    let events = format!("pointsman:{tenant}:events").parse::<Name>();
+                    let events = events.map_err(wrong)?;
+                    self.allowed_with(caller, "pointsman:SendEvent", &events, &facts)?;
                 }
                 Spec::Route(Box::new(spec))
             }

@@ -152,6 +152,91 @@ async fn each_right_that_a_route_needs_is_asked_for() {
     assert_eq!(yard.send(who, "PUT", ORDERS, &spec).await.status, 403);
 }
 
+fn later(event: Value, access: Value) -> String {
+    json!({ "host": "shop.example", "path": "/hook", "event": event, "access": access }).to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_can_be_answered_later() {
+    let yard = Yard::new().await;
+    let (_roundhouse, gatehouse) = (yard.roundhouse().await, yard.gatehouse().await);
+    ready(&yard).await;
+    let event = json!({ "type": "order.received", "keep_headers": { "X-GitHub-Event": "kind" } });
+    let spec = later(event, json!("public"));
+    put(&yard, DEV, ORDERS, &spec, 201).await;
+    yard.until(ORDERS, "live").await;
+    let sent: Value = serde_json::from_str(&spec).unwrap();
+    assert_eq!(gatehouse.functions()[NAME], sent);
+
+    // It uses no function, but its authorizer.
+    let spec = later(
+        json!({ "type": "a" }),
+        json!({ "authorizer": { "function": "check" } }),
+    );
+    put(&yard, DEV, ORDERS, &spec, 200).await;
+    yard.until(ORDERS, "live").await;
+    let check = RESIZE.replace("resize", "check");
+    assert_eq!(yard.send(DEV, "DELETE", &check, "").await.status, 409);
+    assert_eq!(yard.send(DEV, "DELETE", RESIZE, "").await.status, 202);
+
+    let both = json!({ "host": "shop.example", "path": "/", "access": "public", "to": "check",
+                       "event": { "type": "a" } });
+    let neither = json!({ "host": "shop.example", "path": "/", "access": "public" });
+    for (spec, problem) in [
+        (both.to_string(), "either `to` or `event`"),
+        (neither.to_string(), "either `to` or `event`"),
+        (later(json!({}), json!("public")), "event.type"),
+        (later(json!({ "type": 1 }), json!("public")), "event.type"),
+        (later(json!({ "type": "" }), json!("public")), "event.type"),
+        (later(json!("order.received"), json!("public")), "event"),
+    ] {
+        let answer = yard.send(DEV, "PUT", ORDERS, &spec).await;
+        assert_eq!(answer.status, 400, "{spec}");
+        assert!(answer.text.contains(problem), "{spec}: {}", answer.text);
+    }
+}
+
+/// Or a route would send what the one who made it may not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_sends_only_events_that_its_maker_may_send() {
+    let mut yard = Yard::new().await;
+    let _roundhouse = yard.roundhouse().await;
+    ready(&yard).await;
+    let who = "stationmaster:shop:account/some";
+    yard.may(
+        who,
+        &["gatehouse:PutRoute", "gatehouse:OpenRoute"],
+        "*:shop:*",
+    );
+    yard.station.settled().await;
+    let order = later(json!({ "type": "order.received" }), json!("public"));
+    let refused = yard.send(who, "PUT", ORDERS, &order).await;
+    assert_eq!(refused.status, 403);
+    assert!(
+        refused.text.contains("pointsman:SendEvent"),
+        "{}",
+        refused.text
+    );
+
+    // With a policy for some events, only those.
+    let policy = json!({"policy": {"applies_to": "holders", "statements": [
+        {"effect": "allow", "actions": ["gatehouse:PutRoute", "gatehouse:OpenRoute"],
+         "resources": ["gatehouse:shop:*"]},
+        {"effect": "allow", "actions": ["pointsman:SendEvent"],
+         "resources": ["pointsman:shop:events"],
+         "conditions": {"event.type": ["order.*"], "event.source": ["/gatehouse/shop/orders"]}}]}});
+    let policy = serde_json::from_value(policy).unwrap();
+    yard.station.set("stationmaster:shop:policy/some", &policy);
+    yard.station.settled().await;
+    let other = ORDERS.replace("orders", "other");
+    let salary = later(json!({ "type": "salary.paid" }), json!("public"));
+    assert_eq!(yard.send(who, "PUT", ORDERS, &salary).await.status, 403);
+    assert_eq!(yard.send(who, "PUT", &other, &order).await.status, 403);
+    assert_eq!(yard.send(who, "PUT", ORDERS, &order).await.status, 201);
+    // Nor by a change of one that is there.
+    assert_eq!(yard.send(who, "PUT", ORDERS, &salary).await.status, 403);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_operators_give_hosts() {
     let yard = Yard::new().await;
